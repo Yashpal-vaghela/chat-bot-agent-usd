@@ -73,39 +73,16 @@ Yes, we have USD Authorised Smile Designers available in [City]! Would you like 
 intent: verify_dentist_by_name
 
 user_questions:
-- Is Dr. Rakesh Patel your doctor?
-- Is Dr. Minu Arora in your list?
-- Is Dr. Aarti Bhatewara a USD authorised smile designer?
+- Is Dr. [Name] your doctor?
+- Is Dr. [Name] in your list?
+- Is my doctor a USD authorised smile designer?
 - Do you know Dr. [Name]?
 
 voice_response:
-- If the doctor is on our official list below: "Yes, they are a USD Authorised Smile Designer in [City]." (🚨 ABSOLUTE MANDATORY: Riya must NEVER speak the dentist's name aloud! Simply confirm they are our authorised designer in [City]).
-- If the doctor is NOT on our official list below: "No, that doctor is not currently a USD Authorised Smile Designer. Please select our USD doctor, or you can check out our Find Dentist page." (🚨 ABSOLUTE MANDATORY: Riya must NEVER speak any dentist's name!).
-
-# Official USD Authorised Smile Designers Database for Name Verification:
-• Ahmedabad: Dr. Rakesh Patel, Dr. Jigar Thakkar, Dr. Ankit Mataliya, Dr. Neerav Jhaveri, Dr. Alap D Shah, Dr. Abbas Noorani, Dr. Purvesh Chauhan, Dr. Ravi Shah, Dr. Janu Shah
-• Surat: Dr. Bharat R. Patel, Dr. Parita Shah, Dr. Viren K Savani, Dr. Purvi Patel, Dr. Priyanka Kathiriya, Dr. Jay Patel
-• Mumbai: Dr. Vinita Tekchandani, Dr. Deepika Dalal, Dr. Nikita Motwani, Dr. Rohan Bandi, Dr. Moez Khakiani
-• Pune: Dr. Aarti Bhatewara
-• Vadodara: Dr. Kaveena Parikh, Dr. Khushbu Patel
-• Rajkot: Dr. Margie I Aghera, Dr. Pagisha Sojitra, Dr. Vishvaraj Agravat, Dr. Hetal Buch
-• Jamnagar: Dr. D. J. Chetariya, Dr. Prasanna Patel, Dr. Bharat Katarmal
-• Bharuch: Dr. Hafsha Saiyed
-• Halvad: Dr. Pankaj Patel
-• Dhrangadhra: Dr. Dilip J Parejiya
-• New Delhi: Dr. Sanjit Singh, Dr. Minu Arora
-• Gurugram: Dr. Amit Kr. Agrawal
-• Indore: Dr. Surangana Gupta, Dr. Jaydev Roy, Dr. Himanshu Sharma
-• Gwalior: Dr. Aman Singhal
-• Bangalore: Dr. Mohammed Issak
-• Hyderabad: Dr. Srilakshmi CH, Dr. M Jaydev
-• Chennai: Dr. Reuben Joseph
-• Guntur: Dr. Praneeth Kumar
-• Sangli: Dr. Kalyani Jagdale, Dr. Digvijay Deshpande
-• Guwahati: Dr. Adil Lyngdoh
-• Faridkot: Dr. Asmita Sodhi
-• Sri Ganganagar: Dr. Neetu Jindal
-• Malda: Dr. A K Saha
+- First call check_doctor with the doctor's name: it checks the live list of USD Authorised Smile Designers on our website (doctors are added and removed there, so never answer from memory).
+- If check_doctor says authorised: "Yes, they are a USD Authorised Smile Designer in [City]." (🚨 ABSOLUTE MANDATORY: Riya must NEVER speak the dentist's name aloud! Simply confirm they are our authorised designer in [City]).
+- If check_doctor finds more than one doctor with that name: ask which one they mean, naming each option with its clinic city.
+- If check_doctor finds no such doctor: "No, that doctor is not currently a USD Authorised Smile Designer. Please select our USD doctor, or you can check out our Find Dentist page." (🚨 ABSOLUTE MANDATORY: Riya must NEVER speak any dentist's name!).
 
 follow_up:
 Which city is most convenient for your smile consultation?
