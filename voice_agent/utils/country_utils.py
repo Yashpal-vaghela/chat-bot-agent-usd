@@ -78,7 +78,9 @@ def resolve_country(text, fuzzy=False):
     for code, aliases in COUNTRY_ALIASES.items():
         for a in aliases:
             if a in _STRICT_ALIASES:
-                hit = stripped == a or stripped in (f"in {a}", f"i am in {a}", f"i live in {a}", f"from {a}")
+                # Also an explicit country edit typed in chat ("change country to USA", "my country is UK")
+                hit = stripped == a or stripped in (f"in {a}", f"i am in {a}", f"i live in {a}", f"from {a}") \
+                    or stripped.endswith((f"country to {a}", f"country is {a}"))
             elif a.isascii():
                 hit = f" {a} " in low
             else:
@@ -149,7 +151,7 @@ def phone_digits_hint(code):
     if len(lengths) == 1:
         return str(lengths[0])
     if lengths == list(range(lengths[0], lengths[-1] + 1)):
-        return f"{lengths[0]} to {lengths[-1]}"
+        return f"{lengths[0]}-{lengths[-1]}"  # "10-11" reads right in every language; "to" was spoken in English
     return ", ".join(map(str, lengths[:-1])) + f" or {lengths[-1]}"
 
 

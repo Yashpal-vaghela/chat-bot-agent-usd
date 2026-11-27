@@ -17,6 +17,8 @@ API_ATTEMPTS = 2
 # Last full dentist list the API returned (the API always returns every dentist,
 # only the order differs), reused when the API is down or slow.
 _LAST_GOOD_DENTISTS: List[Dict] = []
+_LAST_GOOD_AT = 0.0
+_LAST_API_FAILURE_AT = 0.0
 _PINCODE_COORDS_CACHE: Dict[str, Tuple[float, float]] = {}
 
 
@@ -135,7 +137,7 @@ def fetch_dentists_by_pincode_sync(pincode: str) -> List[Dict]:
     Fetches dentists from API and sorts them by real distance to the provided pincode.
     Uses in-memory caching for performance and minimal latency.
     """
-    global _LAST_GOOD_DENTISTS
+    global _LAST_GOOD_DENTISTS, _LAST_GOOD_AT, _LAST_API_FAILURE_AT
     clean_pin = re.sub(r"\D", "", str(pincode or "")).strip()
     now = time.time()
 
@@ -162,8 +164,11 @@ def fetch_dentists_by_pincode_sync(pincode: str) -> List[Dict]:
         except Exception as e:
             print(f"[WARN] Error fetching dentists from API for pincode '{clean_pin}' (attempt {attempt}): {e}")
 
+    if not api_dentists:
+        _LAST_API_FAILURE_AT = now
     if api_dentists:
         _LAST_GOOD_DENTISTS = api_dentists
+        _LAST_GOOD_AT = now
         if _has_api_distances(api_dentists):
             # API already computed distance from this pincode: use it, no geocoding needed
             sorted_dentists = _sort_by_api_distance(api_dentists)
@@ -219,86 +224,14 @@ async def fetch_dentists_by_pincode_async(pincode: str) -> List[Dict]:
 def get_nearest_dentists(pincode: str, offset: int = 0, limit: int = 3) -> Tuple[List[Dict], int, int]:
     """
     Returns (dentist_slice, total_count, next_offset).
-    Always returns up to `limit` dentists starting at `offset`.
-    Ensures that if a patient's city has fewer than `limit` dentists (e.g. Vadodara has only 2:
-    Dr. Khushbu Patel and Dr. Kaveena Parikh), the remaining dentists are fetched from the nearest
-    adjacent authorised hub city (e.g. Ahmedabad along the arrival route from patient's pincode).
+    Always returns up to `limit` dentists starting at `offset`, in the API's own nearest-first order (the API
+    computes the distance from the pincode). No doctor is added by hand: a hard-coded Vadodara list used to put
+    two named doctors (and an Ahmedabad fallback) first even if the website no longer listed them.
     """
-    clean_pin = re.sub(r"\D", "", str(pincode or "")).strip()
     all_dentists = fetch_dentists_by_pincode_sync(pincode)
     total = len(all_dentists)
     if total == 0:
         return [], 0, 0
-
-    # ⚡ Check if pincode belongs to Vadodara (390xxx / 391xxx) or city with < limit dentists
-    is_vadodara = bool(clean_pin.startswith("390") or clean_pin.startswith("391"))
-    if not is_vadodara and clean_pin:
-        try:
-            from voice_agent.services.dentist_service import get_pincode_city_info
-            c_info = get_pincode_city_info(clean_pin)
-            if c_info and "vadodara" in (c_info.get("canonical_city") or "").lower():
-                is_vadodara = True
-        except Exception:
-            pass
-
-    if is_vadodara:
-        # Vadodara has 2 authorised dentists: Dr. Khushbu Patel and Dr. Kaveena Parikh
-        # Order them by proximity to the specific Vadodara pincode
-        vad_docs = [d for d in all_dentists if get_doctor_city(d) == "Vadodara"]
-        known_vad_names = [d.get("name") for d in vad_docs]
-        if "Dr. Khushbu Patel" not in known_vad_names:
-            vad_docs.append({
-                "name": "Dr. Khushbu Patel",
-                "clinic_name": "Advanced Dentistry",
-                "address": "114-D, Ananta Trendz, Gotri - Laxmipura Rd, near Narayan Garden Road, Laxmipura, Gotri, Vadodara, Gujarat 390023",
-                "pincode": "390023",
-                "city": "Vadodara",
-                "bio": "USD Authorised Smile Designer in Vadodara"
-            })
-        if "Dr. Kaveena Parikh" not in known_vad_names:
-            vad_docs.append({
-                "name": "Dr. Kaveena Parikh",
-                "clinic_name": "Xperteeth dental",
-                "address": "Aasopalav one west, 220, Sevasi, Vadodara, Gujarat 391101",
-                "pincode": "391101",
-                "city": "Vadodara",
-                "bio": "USD Authorised Smile Designer in Vadodara"
-            })
-
-        # 3rd doctor MUST be fetched from the nearest city which is Ahmedabad,
-        # closest to the patient's entry route into Ahmedabad from Vadodara (Expressway NE-1 -> CTM / 382481 / 382350)
-        ahmd_dentists = fetch_dentists_by_pincode_sync("382481")
-        ahmd_docs = [d for d in ahmd_dentists if get_doctor_city(d) == "Ahmedabad"]
-        if not ahmd_docs:
-            ahmd_docs = [
-                {
-                    "name": "Dr. Jigar P. Thakkar",
-                    "clinic_name": "Dantam Microscopic Dental Clinic",
-                    "address": "2nd Floor, Silver harmony 2, 233-A, opp. ICB FLORA, Gota, Ahmedabad, Gujarat 382481",
-                    "pincode": "382481",
-                    "city": "Ahmedabad",
-                    "bio": "USD Authorised Smile Designer in Ahmedabad"
-                },
-                {
-                    "name": "Dr. Rakesh Patel",
-                    "clinic_name": "Magic Smile Dental Clinic",
-                    "address": "1, VAIBHAV PARK, nr. Uma School Road, Nikol - Naroda Rd, Ahmedabad, Gujarat 382350",
-                    "pincode": "382350",
-                    "city": "Ahmedabad",
-                    "bio": "USD Authorised Smile Designer in Ahmedabad"
-                }
-            ]
-
-        # Combine: Vadodara doctors first, then Ahmedabad entry-route doctors, then other nearby
-        seen_names = set()
-        prioritized = []
-        for d in vad_docs + ahmd_docs + all_dentists:
-            nm = d.get("name")
-            if nm and nm not in seen_names:
-                seen_names.add(nm)
-                prioritized.append(d)
-        all_dentists = prioritized
-        total = len(all_dentists)
 
     # Ensure offset is valid
     start = offset % total if offset >= total else offset
@@ -332,10 +265,8 @@ def format_dentist_recommendation_prompt(dentists: List[Dict], pincode: str, off
         lines.append(f"  {i}. {name} ({clinic}{city_info}, Area Pincode: {pin})")
 
     lines.append(
-        "INSTRUCTION: Speak ALL 3 nearest doctor names aloud to the patient! "
-        "CRITICAL: If the patient's city has fewer than 3 doctors (e.g. Vadodara has 2 doctors: Dr. Khushbu Patel and Dr. Kaveena Parikh), the 3rd doctor is from nearby adjacent city (e.g. Dr. Jigar P. Thakkar or Dr. Rakesh Patel in nearby Ahmedabad). "
-        "You MUST speak ALL 3 doctor names aloud! E.g. in Vadodara Dr. Khushbu Patel and Dr. Kaveena Parikh, and in nearby Ahmedabad Dr. Jigar P. Thakkar. "
-        "NEVER speak only 2 doctor names! ALWAYS present all 3 doctor names to the patient! "
+        "INSTRUCTION: Speak ALL 3 doctor names listed above aloud, each with its clinic city (some may be in a "
+        "nearby city), exactly as written - never a name that is not in this list. "
         "Ask if they would like to select one of these doctors, or should our team guide them."
     )
     return "\n".join(lines)
@@ -379,11 +310,136 @@ def get_doctor_city(doctor_dict_or_name: any) -> str:
         if doc_clean == clean_n or doc_clean in clean_n or clean_n in doc_clean:
             return city
 
+    if not addr and clean_n:
+        # A doctor the static table does not know (added on the website later): use the clinic address from the API
+        key = _doctor_key(name)
+        api_doc = next((d for d in _LAST_GOOD_DENTISTS if _doctor_key(d.get("name")) == key), None)
+        if api_doc:
+            addr = f"{api_doc.get('address', '')} {api_doc.get('clinic_name', '')}"
+
     if addr:
         for c in CERTIFIED_CITIES:
             if re.search(r'\b' + re.escape(c) + r'\b', addr, re.IGNORECASE):
                 return c
     return ""
+
+
+# ---------------------------------------------------------------------------------------------
+# Doctor names come from the dentist API, never from a hand-kept list. The API returns every USD
+# Authorised doctor for any pincode, so its list is the truth: doctors added on the website work at
+# once, removed ones are never booked. The static list matched only on the surname, so the patient's
+# "Dr. Chaitali Parikh" (on the API, not in the static list) was booked as "Dr. Kaveena Parikh".
+# ---------------------------------------------------------------------------------------------
+_API_RETRY_AFTER = 60  # seconds to wait before asking a failing API again for the name check
+_REFRESHING = False
+
+
+def _doctor_key(name) -> str:
+    """'Dr. Chaitali Parikh' / 'chaitali parikh' / 'ડૉ. ચૈતાલી પરીખ' -> 'chaitali parikh'."""
+    s = str(name or "")
+    if any(ord(c) > 127 for c in s):
+        try:
+            from voice_agent.services.appointment_service import transliterate_to_english
+            s = transliterate_to_english(s)
+        except Exception:
+            pass
+    s = re.sub(r"^\s*(?:dr|doctor)\b\.?\s*", "", s.lower())
+    s = re.sub(r"[^a-z ]", " ", s)
+    s = re.sub(r"^\s*(?:dr|doctor)\s+", "", s)
+    return " ".join(s.split())
+
+
+def get_api_dentists() -> List[Dict]:
+    """Every USD Authorised doctor from the API (refreshed every CACHE_TTL); [] only when the API is unreachable."""
+    global _REFRESHING
+    now = time.time()
+    if _LAST_GOOD_DENTISTS:
+        if now - _LAST_GOOD_AT >= CACHE_TTL and not _REFRESHING and now - _LAST_API_FAILURE_AT >= _API_RETRY_AFTER:
+            # Stale: answer from the list we have (callers run inside a live call) and refresh it in the background
+            import threading
+
+            def _refresh():
+                global _REFRESHING
+                try:
+                    fetch_dentists_by_pincode_sync("")
+                finally:
+                    _REFRESHING = False
+            _REFRESHING = True
+            threading.Thread(target=_refresh, daemon=True).start()
+        return _LAST_GOOD_DENTISTS
+    if now - _LAST_API_FAILURE_AT < _API_RETRY_AFTER:
+        return []
+    fetch_dentists_by_pincode_sync("")
+    return _LAST_GOOD_DENTISTS
+
+
+def _narrow_by_city(hits: List[Dict], city: Optional[str]) -> List[Dict]:
+    if len(hits) > 1 and city:
+        in_city = [d for d in hits if (get_doctor_city(d) or "").lower() == str(city).strip().lower()]
+        if in_city:
+            return in_city
+    return hits
+
+
+def _match_doctor_in(key: str, pool: List[Dict], city: Optional[str]) -> Tuple[Optional[Dict], str]:
+    import difflib
+    entries, seen = [], set()
+    for d in pool:
+        k = _doctor_key(d.get("name"))
+        if k and d.get("name") not in seen:
+            seen.add(d.get("name"))
+            entries.append((d, k))
+    qt = key.split()
+
+    def _result(hits):
+        hits = _narrow_by_city(hits, city)
+        if len(hits) == 1:
+            return hits[0], "found"
+        return (None, "ambiguous") if hits else (None, "none")
+
+    # 1. The full name
+    exact = [d for d, k in entries if k == key]
+    if exact:
+        return exact[0], "found"
+    # 2. Every word said is in the name ("chaitali parikh" -> "Dr. Chaitali Parikh"), or the whole name is inside
+    #    what was said ("dr jigar p thakkar" -> "Dr. Jigar Thakkar")
+    if len(qt) >= 2:
+        hits = [d for d, k in entries if set(qt) <= set(k.split())]
+        hits += [d for d, k in entries if d not in hits and len(k.split()) >= 2 and set(k.split()) <= set(qt)]
+        if hits:
+            return _result(hits)
+    # 3. One word: a first name or surname. "Parikh" alone fits two doctors -> ambiguous, never a guess
+    if len(qt) == 1 and len(qt[0]) >= 3:
+        hits = [d for d, k in entries if qt[0] in k.split()]
+        if hits:
+            return _result(hits)
+    # 4. Spelling / transliteration differences ("kavina parikh", "chaitaly parik"): one clear winner only
+    scored = sorted(((difflib.SequenceMatcher(None, key, k).ratio(), i) for i, (d, k) in enumerate(entries)), reverse=True)
+    if scored and scored[0][0] >= 0.8 and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.08):
+        return entries[scored[0][1]][0], "found"
+    return None, "none"
+
+
+def resolve_api_doctor(name, preferred: Optional[List[Dict]] = None, city: Optional[str] = None) -> Tuple[Optional[Dict], str]:
+    """(API dentist dict, status) for a spoken / typed doctor name. status: 'found', 'ambiguous', 'none', or
+    'unavailable' (API unreachable - callers may then fall back to the static list). The doctors Riya just listed
+    (`preferred`) are checked first, so 'Dr. Parikh' means the Parikh she named; `city` only breaks ties."""
+    key = _doctor_key(name)
+    if not key:
+        return None, "none"
+    api = get_api_dentists()
+    if not api:
+        return None, "unavailable"
+    api_keys = {_doctor_key(d.get("name")) for d in api}
+    pref = [d for d in (preferred or []) if isinstance(d, dict) and _doctor_key(d.get("name")) in api_keys]
+    status = "none"
+    for pool in ([pref] if pref else []) + [api]:
+        doc, status = _match_doctor_in(key, pool, city)
+        if doc:
+            # Always hand back the API's own record (exact spelling, clinic address)
+            api_doc = next((d for d in api if _doctor_key(d.get("name")) == _doctor_key(doc.get("name"))), doc)
+            return api_doc, "found"
+    return None, status
 
 
 # Opener for the dentist list spoken right after the patient confirmed their area. The list used to start with
@@ -436,12 +492,13 @@ def format_dentists_speech_text(
     if u_city_norm and not is_more:
         local_docs = [d for d in dentists if (get_doctor_city(d) or "").lower() == u_city_norm]
         other_docs = [d for d in dentists if (get_doctor_city(d) or "").lower() != u_city_norm]
-        if len(local_docs) == 2 and len(other_docs) == 1:
+        # The 3rd doctor's city comes from the API address; without one the generic wording below is used
+        other_c = (get_doctor_city(other_docs[0]) or other_docs[0].get("city") or "") if len(other_docs) == 1 else ""
+        if len(local_docs) == 2 and len(other_docs) == 1 and other_c:
             doc1 = local_docs[0].get("name", "").strip()
             doc2 = local_docs[1].get("name", "").strip()
             doc3 = other_docs[0].get("name", "").strip()
-            other_c = get_doctor_city(other_docs[0]) or other_docs[0].get("city", "Ahmedabad")
-            u_c_disp = user_city.title() if user_city else "Vadodara"
+            u_c_disp = user_city.title()
             lk_pref = (lang[:2] if lang else "en").lower()
             if lk_pref == "gu":
                 prefix = f"તમારા અપડેટ કરેલા પિનકોડ {pincode} મુજબ" if is_update else f"તમારા પિનકોડ {pincode} મુજબ"
@@ -901,50 +958,13 @@ def get_nearest_dentists_for_travel(patient_pincode: str, patient_city: str, tar
         d for d in all_dentists
         if (d.get("city") and t_city_l in d.get("city", "").lower()) or
            (d.get("address") and t_city_l in d.get("address", "").lower()) or
+           ((get_doctor_city(d) or "").lower() == t_city_l) or
            (entry_pincode and d.get("pincode", "")[:3] == entry_pincode[:3])
     ]
     print(f"[TRAVEL-SUCCESS] 🎯 Found {len(target_city_dentists)} dentists in '{target_city}' closest to entry route: {[d.get('name') for d in target_city_dentists[:3]]}")
 
-    if len(target_city_dentists) >= 3:
-        return target_city_dentists[:3]
-
-    # Robust verified doctor list for primary dental hubs if external API timed out or lacks local metadata
-    if "mumbai" in t_city_l:
-        if len(target_city_dentists) >= 3:
-            return target_city_dentists[:3]
-        return [
-            {"name": "Dr. Nikita Motwani", "clinic_name": "Smile Designers", "pincode": "400053", "city": "Mumbai", "area": "Andheri West"},
-            {"name": "Dr. Moez Khakiani", "clinic_name": "Khakiani's Dental Centre", "pincode": "400050", "city": "Mumbai", "area": "Bandra West"},
-            {"name": "Dr. Vinita Tekchandani", "clinic_name": "Dentistree", "pincode": "400052", "city": "Mumbai", "area": "Khar West"},
-        ]
-
-    if "surat" in t_city_l:
-        if "395009" in entry_pincode:
-            return [
-                {"name": "Dr. Purvi Patel", "clinic_name": "NuFace Maxillofacial & Dental Hospital", "pincode": "395009", "city": "Surat", "area": "Adajan"},
-                {"name": "Dr. Bharat R. Patel", "clinic_name": "Smile Dental Clinic", "pincode": "395009", "city": "Surat", "area": "Adajan"},
-                {"name": "Dr. Priyanka Kathiriya", "clinic_name": "Kathiriya Dental Care", "pincode": "395004", "city": "Surat", "area": "Dabholi"},
-            ]
-        elif "394101" in entry_pincode:
-            return [
-                {"name": "Dr. Viren K Savani", "clinic_name": "Savani Dental Care And Implant Center", "pincode": "394101", "city": "Surat", "area": "Mota Varachha"},
-                {"name": "Dr. Priyanka Kathiriya", "clinic_name": "Kathiriya Dental Care", "pincode": "395004", "city": "Surat", "area": "Dabholi"},
-                {"name": "Dr. Purvi Patel", "clinic_name": "NuFace Maxillofacial & Dental Hospital", "pincode": "395009", "city": "Surat", "area": "Adajan"},
-            ]
-        else:
-            return [
-                {"name": "Dr. Jay Patel", "clinic_name": "Four Seasons Dental", "pincode": "395007", "city": "Surat", "area": "Vesu"},
-                {"name": "Dr. Parita Shah", "clinic_name": "Denticare Dental Care Centre", "pincode": "395007", "city": "Surat", "area": "Parle Point"},
-                {"name": "Dr. Purvi Patel", "clinic_name": "NuFace Maxillofacial & Dental Hospital", "pincode": "395009", "city": "Surat", "area": "Adajan"},
-            ]
-
-    if "ahmedabad" in t_city_l:
-        return [
-            {"name": "Dr. Alap D Shah", "clinic_name": "IVORIES DENTAL CLINIC", "pincode": "380015", "city": "Ahmedabad", "area": "Prahlad Nagar"},
-            {"name": "Dr. Neerav Jhaveri", "clinic_name": "EZ Integrated Dental Solutions", "pincode": "380015", "city": "Ahmedabad", "area": "SG Highway"},
-            {"name": "Dr. Ravi Shah", "clinic_name": "Karma Dental", "pincode": "380054", "city": "Ahmedabad", "area": "Bodakdev"},
-        ]
-
+    # Only API doctors: fewer than 3 in that city means fewer than 3 are listed on the website. (A hand-written
+    # Mumbai / Surat / Ahmedabad list used to fill in here and could name doctors the website no longer has.)
     return target_city_dentists[:3] if target_city_dentists else all_dentists[:3]
 
 

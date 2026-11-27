@@ -520,6 +520,11 @@ def _levenshtein_distance(s1: str, s2: str) -> int:
     return dp[m][n]
 
 
+# Real words within a few letters of "cancel" that must never count as a cancellation
+_NOT_CANCEL_WORDS = {"cancer", "cancers", "canal", "canals", "candle", "candles", "camel", "casual", "castle",
+                     "consul", "council", "counsel", "kernel", "cancun", "cereal", "sandal", "scandal", "channel"}
+
+
 def is_cancel_submit(text: str, session=None) -> bool:
     """Ultra-robust typo-tolerant and multilingual cancellation detector for chat and voice mode."""
     if not text:
@@ -527,6 +532,10 @@ def is_cancel_submit(text: str, session=None) -> bool:
 
     tl = text.lower().strip()
     tl = re.sub(r"[\s.,!?\\/]+$", "", tl)
+    # Remove real words that only look like "cancel" ("oral cancer", "root canal"): the keyword "cance" below is
+    # matched as a substring and caught them
+    tl = re.sub(r"\b(?:" + "|".join(sorted(_NOT_CANCEL_WORDS, key=len, reverse=True)) + r")\b", " ", tl)
+    tl = re.sub(r"\s+", " ", tl).strip()
 
     # If user is actively typing an edit request without saying cancel, skip
     update_words = ["change", "update", "badal", "badlo", "sudharo", "ferfar", "બદલો", "સુધારો", "અપડેટ", "ફેરફાર", "बदलो", "अपडेट", "सुधारो"]
@@ -606,18 +615,17 @@ def is_cancel_submit(text: str, session=None) -> bool:
     if any(kw in tl for kw in cancel_keywords):
         return True
 
-    # Fuzzy word match for English typos of cancel (e.g. edit distance <= 2)
+    # Fuzzy word match for English typos of cancel. Short words are too close to everyday words for 2 edits:
+    # a misheard Spanish caption "...cerca de casa" counted as cancel ("casa" ~ "cansal"), and so did the dental
+    # words "canal" (root canal) and "cancer". 5-letter words may differ by 1 edit, longer words by 2; typos listed
+    # above are matched exactly anyway.
     words = re.findall(r"[a-z]+", tl)
     for w in words:
-        if 4 <= len(w) <= 10:
+        if 5 <= len(w) <= 10 and w not in _NOT_CANCEL_WORDS:
             if (w.startswith("c") or w.startswith("k") or w.startswith("s")):
-                if (
-                    _levenshtein_distance(w, "cancel") <= 2
-                    or _levenshtein_distance(w, "cancle") <= 2
-                    or _levenshtein_distance(w, "cancsal") <= 2
-                    or _levenshtein_distance(w, "cencil") <= 2
-                    or _levenshtein_distance(w, "cansal") <= 2
-                ):
+                max_edits = 1 if len(w) == 5 else 2
+                if any(_levenshtein_distance(w, target) <= max_edits
+                       for target in ("cancel", "cancle", "cancsal", "cencil", "cansal")):
                     return True
 
     # Contextual decline detection: if consultation/booking is in progress and user says 'no', 'nahi', 'nathi', 'reva do'
@@ -644,7 +652,11 @@ def is_cancel_submit(text: str, session=None) -> bool:
                     "no thanks", "no thank you", "not interested", "dont want", "don't want",
                     "dont book", "don't book", "no appointment", "stop booking", "reva de"
                 ]
-                if tl in decline_terms or any(tl == dt or tl.startswith(dt + " ") or tl.endswith(" " + dt) for dt in decline_terms):
+                # Only a short reply is a decline: a long sentence that merely starts with "no" ("no problem, go
+                # ahead", or a misheard caption like "No funciona una que vive cerca de casa") is not a cancel
+                short_reply = len(tl.split()) <= 5
+                if tl in decline_terms or (short_reply and any(
+                        tl.startswith(dt + " ") or tl.endswith(" " + dt) for dt in decline_terms)):
                     return True
 
     return False
@@ -677,8 +689,8 @@ def consultation_requested_in_text(text):
     return bool(re.search(
         r"\b(?:please (?:book|schedule)|(?:want|would like) to (?:book|schedule)|can you (?:book|schedule))\b"
         r"|^\s*book (?:me |my |an? )?(?:appointment|consultation)\b"
-        r"|(?:अपॉइंटमेंट|अपोइंटमेंट|कंसल्टेशन).{0,18}(?:बुक (?:कर|कीजिए)|लेनी है|करानी है)"
-        r"|(?:અપૉઇન્ટમેન્ટ|અપોઇન્ટમેન્ટ|કન્સલ્ટેશન).{0,18}(?:બુક કર|લેવી છે|કરાવવી છે)",
+        r"|(?:अपॉइंटमेंट|अपोइंटमेंट|अप्वाइंटमेंट|कंसल्टेशन).{0,18}(?:बुक (?:कर|कीजिए)|लेनी है|करानी है|करनी है)"
+        r"|(?:અપૉઇન્ટમેન્ટ|અપોઇન્ટમેન્ટ|એપૉઇન્ટમેન્ટ|એપોઈન્ટમેન્ટ|કન્સલ્ટેશન).{0,18}(?:બુક કર|લેવી છે|કરાવવી છે|કરવી છે)",
         (text or "").casefold(),
     ))
 

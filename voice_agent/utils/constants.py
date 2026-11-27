@@ -3,9 +3,9 @@ import os
 INACTIVITY_TIMEOUT = 30  # seconds of inactivity before disconnecting
 SILENCE_TIMEOUT = 12     # seconds of user silence before sending nudge
 
-GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "models/gemini-3.1-flash-live-preview")
+GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "models/gemini-3.8-live")
 GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite")
-GEMINI_VOICE_NAME = os.getenv("GEMINI_VOICE_NAME", "Aoede")
+GEMINI_VOICE_NAME = os.getenv("GEMINI_VOICE_NAME", "Achernar")
 
 DEFAULT_LANGUAGE = "en-IN"
 

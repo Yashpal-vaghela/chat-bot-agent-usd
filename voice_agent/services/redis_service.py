@@ -8,6 +8,12 @@ load_dotenv()
 _redis_client = None
 _redis_checked = False
 
+
+def prompts_from_files():
+    """PROMPTS_FROM_FILES=1 makes this server read prompts and knowledge from the local files instead of the
+    Redis cache (which production shares), so edited prompts can be tested locally before syncing Redis."""
+    return os.getenv("PROMPTS_FROM_FILES", "").strip().lower() in ("1", "true", "yes")
+
 def get_redis_client():
     """
     Returns a connected Redis client instance.
@@ -141,7 +147,7 @@ def get_knowledge_base_txt_from_redis():
     Fetches the master knowledge_base.txt content directly from Redis.
     Returns None if Redis is unavailable or key not found.
     """
-    client = get_redis_client()
+    client = None if prompts_from_files() else get_redis_client()
     if client:
         try:
             return client.get("usd:knowledge:master_txt")
@@ -155,7 +161,7 @@ def get_cached_knowledge_from_redis():
     Fetches the compiled knowledge base directly from Redis.
     Returns None if Redis is unavailable or key not found.
     """
-    client = get_redis_client()
+    client = None if prompts_from_files() else get_redis_client()
     if client:
         try:
             return client.get("usd:knowledge:compiled")
@@ -168,7 +174,7 @@ def get_cached_prompts_from_redis():
     Fetches the compiled prompt templates directly from Redis.
     Returns None if Redis is unavailable or key not found.
     """
-    client = get_redis_client()
+    client = None if prompts_from_files() else get_redis_client()
     if client:
         try:
             return client.get("usd:prompt:templates")
@@ -181,10 +187,10 @@ def lookup_knowledge_topic_from_redis(topic_name: str):
     Fetches a specific knowledge section (e.g., 'pricing', 'treatments', 'faq', 'dentists')
     directly from Redis in 1-2 milliseconds.
     """
-    client = get_redis_client()
+    client = None if prompts_from_files() else get_redis_client()
     if not client:
         return None
-        
+
     clean_topic = topic_name.strip().lower().replace(".yaml", "")
     key = f"usd:knowledge:{clean_topic}"
     try:

@@ -1132,11 +1132,301 @@ def get_turn_text(turn):
                 return c[0].strip()
     return ""
 
+
+RESUME_WELCOME = {"gu": "ફરી સ્વાગત છે.", "hi": "फिर से स्वागत है।", "en": "Welcome back."}
+RESUME_CONTINUE = {"gu": "ચાલો, તમારી બુકિંગ આગળ વધારીએ.", "hi": "चलिए, आपकी बुकिंग आगे बढ़ाते हैं।",
+                   "en": "Let's continue your booking."}
+
+
+def resume_welcome_texts():
+    """Every opening line a reopened voice call can start with; the TTS endpoint pre-generates them."""
+    return [text for lang, welcome in RESUME_WELCOME.items() for text in (welcome, f"{welcome} {RESUME_CONTINUE[lang]}")]
+
+
+def build_resume_recap(history, head=6, tail=4, max_chars=220):
+    """Short recap of the chat bubbles for a close / reopen: the first turns (name, concern) and the last turns
+    (where the talk stopped). Kept small on purpose: it sits in the Live context for the rest of the call.
+    6 head lines (was 4): when the first answer was misheard, the name came one exchange later and was cut off."""
+    if not isinstance(history, list):
+        return ""
+    lines = []
+    for turn in history:
+        if not isinstance(turn, dict):
+            continue
+        text = " ".join(get_turn_text(turn).split())
+        if not text or text.startswith("SYSTEM INSTRUCTION") or text.startswith("[BACKEND NOTE"):
+            continue
+        who = "Riya" if turn.get("role") in ("model", "assistant") else "Patient"
+        lines.append(f"{who}: {text[:max_chars]}{'...' if len(text) > max_chars else ''}")
+    if len(lines) > head + tail:
+        lines = lines[:head] + ["..."] + lines[-tail:]
+    return "\n".join(lines)
+
+
 class ConversationManager:
     def __init__(self, session, send_json_callback, gemini_client):
         self.session = session
         self.send_json = send_json_callback
         self.gemini_client = gemini_client
+
+    def _slot_payload_fields(self, **overrides):
+        """Consistent frontend slot + user metadata fields for WS events."""
+        bs = self.session.booking_slots
+        payload = {
+            "slots": self.session.get_frontend_slots(),
+            "userName": self.session.user_name,
+            "userConcern": self.session.user_concern,
+            "userProfession": getattr(self.session, "user_profession", "") or "",
+            "userCity": bs.get("city"),
+            "userCountry": bs.get("country"),
+            "userCountryCode": bs.get("country_code"),
+            "userDoctor": bs.get("doctor_name"),
+            "userPhone": bs.get("phone"),
+            "userPincode": bs.get("pincode"),
+        }
+        payload.update(overrides)
+        return payload
+
+    def apply_frontend_slots(self, data, *, from_sync=False):
+        """Accept authoritative, non-empty, server-validated slot updates from Frontend
+        (restore_slots, sync_frontend_slots, text_input, resume_booking)."""
+        if not isinstance(data, dict):
+            return False
+        from voice_agent.utils import country_utils as cu
+        from voice_agent.utils.helpers import normalize_mobile, get_review_summary_problem
+        from voice_agent.services.appointment_service import is_matched_doctor
+
+        session = self.session
+        bs = session.booking_slots
+        changed = False
+        client_slots = data.get("slots") if isinstance(data.get("slots"), dict) else {}
+        resume = data.get("booking_resume") if isinstance(data.get("booking_resume"), dict) else {}
+        msg_type = str(data.get("type") or "")
+
+        _EMPTY = {"", "none", "null", "-", "--", "not provided", "unknown"}
+
+        def _clean(v):
+            if v is None or isinstance(v, (bool, dict, list)):
+                return ""
+            s = str(v).strip()
+            return "" if s.lower() in _EMPTY else s
+
+        # 1. Name (unconditional override when valid & non-empty)
+        raw_name = _clean(data.get("userName")) or _clean(client_slots.get("name")) or _clean(client_slots.get("user_name"))
+        if not raw_name:
+            fn_s = _clean(client_slots.get("first_name"))
+            ln_s = _clean(client_slots.get("last_name"))
+            if fn_s:
+                raw_name = f"{fn_s} {ln_s}".strip() if ln_s else fn_s
+        if raw_name and 2 <= len(raw_name) <= 45 and "[" not in raw_name and ":" not in raw_name:
+            rn_low = raw_name.lower()
+            if rn_low not in ("patient", "user", "riya", "usd", "consultant", "assistant") and "riya" not in rn_low and "usd" not in rn_low:
+                parts = raw_name.split()
+                fn = parts[0].strip()
+                ln = " ".join(parts[1:]).strip() if len(parts) > 1 else "-"
+                if session.user_name != raw_name or bs.get("first_name") != fn or bs.get("last_name") != ln:
+                    session.user_name = raw_name
+                    bs["first_name"] = fn
+                    bs["last_name"] = ln
+                    changed = True
+
+        # 2. Concern (unconditional override when valid & non-empty)
+        raw_concern = (
+            _clean(data.get("userConcern"))
+            or _clean(client_slots.get("concern"))
+            or _clean(client_slots.get("user_concern"))
+            or _clean(client_slots.get("message"))
+        )
+        if raw_concern and len(raw_concern) >= 2:
+            rc_low = raw_concern.lower()
+            _ack_only = {
+                "yes", "no", "ok", "okay", "yeah", "yep", "sure", "haan", "ha", "haa", "ji",
+                "હા", "જી", "हाँ", "हां", "dental consultation appointment request",
+            }
+            if rc_low not in _ack_only:
+                if session.user_concern != raw_concern or bs.get("message") != raw_concern:
+                    session.user_concern = raw_concern
+                    bs["message"] = raw_concern
+                    changed = True
+        if session.user_name and session.user_concern and session.user_concern.strip().casefold() == session.user_name.strip().casefold():
+            session.user_concern = ""
+            bs["message"] = ""
+            changed = True
+
+        # 3. Profession (unconditional override when valid & non-empty)
+        raw_prof = (
+            _clean(data.get("userProfession"))
+            or _clean(client_slots.get("profession"))
+            or _clean(client_slots.get("user_profession"))
+            or _clean(resume.get("profession"))
+        )
+        if raw_prof and len(raw_prof) >= 2:
+            rp_low = raw_prof.lower()
+            if rp_low not in {"yes", "no", "ok", "okay", "haan", "ha", "ji", "none", "not asked", "not shared yet"}:
+                if getattr(session, "user_profession", "") != raw_prof:
+                    session.user_profession = raw_prof
+                    changed = True
+                session.profession_asked = True
+                session.profession_done = True
+                session.profession_prompt_pending = False
+
+        # 4. Optional email & server IDs (never downgrade server submission state from sync)
+        raw_email = _clean(client_slots.get("email"))
+        if raw_email and "@" in raw_email and bs.get("email") != raw_email:
+            bs["email"] = raw_email
+            changed = True
+        for id_key in ("submission_id", "api_id", "godaddy_id"):
+            if bs.get(id_key) in (None, "", "--") and client_slots.get(id_key) and isinstance(client_slots.get(id_key), (str, int)):
+                bs[id_key] = client_slots[id_key]
+                changed = True
+
+        # 5. Country & Country Code (validated against country_utils)
+        same_turn_location = getattr(session, "intl_location_handled_turn", None) == session.current_voice_turn_id
+        raw_cc = _clean(data.get("userCountryCode")) or _clean(client_slots.get("country_code"))
+        raw_country = _clean(data.get("userCountry")) or _clean(client_slots.get("country"))
+        valid_cc = ""
+        if raw_cc and raw_cc.upper() in cu.ALL_COUNTRIES:
+            valid_cc = raw_cc.upper()
+        elif raw_country:
+            resolved = cu.resolve_country(raw_country, fuzzy=False)
+            if resolved and resolved in cu.ALL_COUNTRIES:
+                valid_cc = resolved
+        if valid_cc and not (from_sync and same_turn_location):
+            old_cc = bs.get("country_code") or ""
+            if old_cc != valid_cc:
+                bs["country_code"] = valid_cc
+                bs["country"] = cu.country_name(valid_cc)
+                session.remembered_country_code = valid_cc
+                changed = True
+            elif not bs.get("country"):
+                bs["country"] = cu.country_name(valid_cc)
+                changed = True
+
+        active_cc = (bs.get("country_code") or getattr(session, "remembered_country_code", "") or "").upper()
+        is_intl = cu.is_international(active_cc) if active_cc else False
+        af = getattr(session, "asking_for_field", None)
+
+        location_locked_pending = (
+            getattr(session, "city_confirm_needed", False)
+            or bool(getattr(session, "pending_intl_city", None))
+            or bool(getattr(session, "intl_city_options", ()))
+            or af in ("city_confirmation", "intl_city_confirm", "intl_city")
+            or (from_sync and same_turn_location)
+        )
+        is_text_input = (msg_type == "text_input")
+
+        # 6. Pincode / Postal Code (server-validated)
+        raw_pin = _clean(data.get("userPincode")) or _clean(client_slots.get("pincode"))
+        if raw_pin and active_cc and not location_locked_pending and not (is_text_input and af in ("city", "pincode")):
+            valid_pin = cu.validate_postal(raw_pin, active_cc)
+            if valid_pin and bs.get("pincode") != valid_pin:
+                bs["pincode"] = valid_pin
+                changed = True
+
+        # 7. City (validated non-placeholder, preserving server city confirmation / edit guards)
+        raw_city = _clean(data.get("userCity")) or _clean(client_slots.get("city"))
+        if raw_city and not location_locked_pending and not (is_text_input and af == "city"):
+            if len(raw_city) >= 2 and raw_city.lower() not in {"india", "nearest", "nearby", "closest"}:
+                if is_intl:
+                    clean_city = raw_city.title() if raw_city.isascii() else raw_city
+                else:
+                    clean_city = extract_certified_city_from_text(raw_city) or (raw_city.title() if raw_city.isascii() else raw_city)
+                if clean_city and clean_city.lower() not in {"india", "nearest", "nearby", "closest"}:
+                    if bs.get("city") != clean_city:
+                        bs["city"] = clean_city
+                        if active_cc == "IN":
+                            session.city_manually_confirmed = True
+                        changed = True
+
+        # 8. Clinic City (travel booking; reject placeholder "Nearest")
+        raw_clinic_city = _clean(client_slots.get("clinic_city"))
+        if raw_clinic_city and raw_clinic_city.lower() not in {"nearest", "nearby", "closest", "india"}:
+            if bs.get("clinic_city") != raw_clinic_city:
+                bs["clinic_city"] = raw_clinic_city
+                changed = True
+
+        # 9. Doctor Name (validated against USD Authorised doctors)
+        raw_doc = _clean(data.get("userDoctor")) or _clean(client_slots.get("doctor_name")) or _clean(client_slots.get("doctor"))
+        if raw_doc and not (is_text_input and af in ("city", "doctor")):
+            doc_city_ctx = bs.get("clinic_city") or bs.get("city") or None
+            matched_doc = is_matched_doctor(raw_doc, city=doc_city_ctx, preferred=self.session.recommended_dentists) or is_matched_doctor(raw_doc, city=None, preferred=self.session.recommended_dentists)
+            if matched_doc and bs.get("doctor_name") != matched_doc:
+                bs["doctor_name"] = matched_doc
+                changed = True
+
+        # 10. Phone (validated via country_utils for international or 10-digit Indian mobile)
+        raw_phone = _clean(data.get("userPhone")) or _clean(client_slots.get("phone"))
+        if raw_phone and not (is_text_input and af == "phone" and getattr(session, "phone_invalid", False)):
+            valid_phone = ""
+            if active_cc and cu.is_international(active_cc):
+                nat = cu.normalize_phone(raw_phone, active_cc)
+                if nat:
+                    valid_phone = cu.format_e164(nat, active_cc)
+            elif not (raw_phone.startswith("+") and not active_cc):
+                valid_phone = normalize_mobile(raw_phone) or ""
+            if valid_phone and bs.get("phone") != valid_phone:
+                bs["phone"] = valid_phone
+                changed = True
+
+        # 11. Propagate verified updates into existing review summary (or confirmed frontend summary)
+        if getattr(session, "last_review_summary_slots", None):
+            lrs = session.last_review_summary_slots
+            if session.user_name:
+                lrs["user_name"] = session.user_name
+                lrs["first_name"] = bs.get("first_name", "")
+                lrs["last_name"] = bs.get("last_name", "-")
+            if session.user_concern:
+                lrs["user_concern"] = session.user_concern
+                lrs["message"] = session.user_concern
+            if bs.get("doctor_name"):
+                lrs["doctor_name"] = bs["doctor_name"]
+        elif data.get("reviewSummaryConfirmed") is True:
+            candidate = {
+                "user_name": session.user_name,
+                "first_name": bs.get("first_name", ""),
+                "last_name": bs.get("last_name", "-"),
+                "user_concern": session.user_concern,
+                "message": bs.get("message") or session.user_concern,
+                "country": bs.get("country", ""),
+                "country_code": bs.get("country_code", ""),
+                "city": bs.get("city", ""),
+                "pincode": bs.get("pincode", ""),
+                "doctor_name": bs.get("doctor_name", ""),
+                "phone": bs.get("phone", ""),
+            }
+            if not get_review_summary_problem(candidate):
+                session.last_review_summary_slots = candidate
+
+        return changed
+
+    async def handle_frontend_slot_sync(self, data):
+        """Handle sync_frontend_slots / restore_slots messages cleanly and update Gemini memory."""
+        if "isVoiceMode" in data:
+            self.session.latest_client_is_voice_mode = data.get("isVoiceMode") is not False
+        session = self.session
+        # During a voice call the browser re-reads name / concern / summary from the chat bubbles, i.e. from the
+        # speech-to-text captions ("Notma beta chali gayi hai" became the concern) and from the caption of Riya's
+        # spoken summary. That overwrote the server-checked English CRM values (Nikhil / Gum swelling issues) with
+        # 'નિખિલ' / a broken Gujarati sentence. While a voice call is under way the patient details therefore come
+        # only from Gemini's tools; the sync at connect time (empty transcript: a reopened call) is still applied.
+        voice_call_running = (data.get("type") == "sync_frontend_slots" and session.latest_client_is_voice_mode
+                              and bool(session.transcript_history))
+        if voice_call_running:
+            from voice_agent.ai.session_manager import caption_guard
+            summary_before = dict(session.last_review_summary_slots or {})
+            with caption_guard():
+                changed = self.apply_frontend_slots(data, from_sync=True)
+            if summary_before:
+                session.last_review_summary_slots = summary_before
+        else:
+            changed = self.apply_frontend_slots(data, from_sync=True)
+        if changed:
+            if self.gemini_client and self.session.gemini_ws:
+                await self.gemini_client.sync_slots_to_gemini()
+            await self.send_json({
+                "type": "sync_slots",
+                **self._slot_payload_fields()
+            })
 
     async def resume_booking(self, data):
         """Resume from the last server snapshot without treating reconnect as a patient turn."""
@@ -1145,14 +1435,9 @@ class ConversationManager:
 
         session = self.session
         slots = session.booking_slots
+        self.apply_frontend_slots(data, from_sync=False)
         saved = data.get("slots")
         if isinstance(saved, dict):
-            for key in (
-                "first_name", "last_name", "email", "message", "country_code", "city", "pincode",
-                "phone", "doctor_name", "clinic_city", "submission_id", "api_id", "godaddy_id",
-            ):
-                if slots.get(key) in (None, "", "--") and saved.get(key) and isinstance(saved[key], (str, int)):
-                    slots[key] = saved[key]
             for key in ("is_submitted", "is_cancel"):
                 if saved.get(key) is True:
                     slots[key] = True
@@ -1169,6 +1454,8 @@ class ConversationManager:
             resume = {}
         field = session.asking_for_field or resume.get("field")
         code = str(slots.get("country_code") or "").upper()
+        if code not in cu.ALL_COUNTRIES and getattr(session, "remembered_country_code", "") in cu.ALL_COUNTRIES:
+            code = session.remembered_country_code
         if code not in cu.ALL_COUNTRIES:
             # Older snapshots can contain an Indian PIN and city without a country field.
             code = "IN" if field != "country" and slots.get("city") and cu.validate_postal(slots.get("pincode"), "IN") else ""
@@ -1184,17 +1471,21 @@ class ConversationManager:
             session.is_language_established = True
         lang = session.current_language[:2]
         welcome, concern_question, consent_question, submitted, cancelled = {
-            "gu": ("ફરી સ્વાગત છે.", "તમને દાંતની શું સમસ્યા છે?",
+            "gu": (RESUME_WELCOME["gu"], "તમને દાંતની શું સમસ્યા છે?",
                    "શું હું તમારી કન્સલ્ટેશન બુક કરવામાં મદદ કરું?",
                    "તમારી અપૉઇન્ટમેન્ટની વિનંતી સબમિટ થઈ ગઈ છે.", "હું તમને કેવી રીતે મદદ કરી શકું?"),
-            "hi": ("फिर से स्वागत है।", "आपको दाँतों की क्या समस्या है?",
+            "hi": (RESUME_WELCOME["hi"], "आपको दाँतों की क्या समस्या है?",
                    "क्या मैं आपका कंसल्टेशन बुक करने में मदद करूँ?",
                    "आपकी अपॉइंटमेंट की रिक्वेस्ट भेज दी गई है।", "मैं आपकी क्या मदद कर सकती हूँ?"),
         }.get(lang, (
-            "Welcome back.", "What dental concern would you like help with?",
+            RESUME_WELCOME["en"], "What dental concern would you like help with?",
             "Would you like me to help you book a consultation?",
             "Your appointment request has been submitted.", "How can I help you today?",
         ))
+
+        recap = build_resume_recap(data.get("history"))
+        if recap:
+            session.resume_recap = recap
 
         first = str(slots.get("first_name") or "").strip()
         last = str(slots.get("last_name") or "").strip()
@@ -1220,10 +1511,19 @@ class ConversationManager:
             field, question = None, submitted
         elif slots.get("is_cancel") or session.consultation_declined:
             field, question = None, cancelled
-        elif not session.user_name:
+        elif not session.user_name and not session.resume_recap:
             field, question = "name", get_missing_field_message(lang, "name")
-        elif not session.user_concern:
+        elif not session.user_concern and not session.resume_recap:
             field, question = "concern", concern_question
+        elif not session.consultation_agreed and not code:
+            if session.resume_recap and not (session.user_name and session.user_concern):
+                # The bubbles hold the name / concern: Riya continues from them instead of asking again
+                field, question = None, {
+                    "gu": "ચાલો, જ્યાંથી અટક્યા હતા ત્યાંથી આગળ વધીએ.",
+                    "hi": "चलिए, जहाँ रुके थे वहीं से आगे बढ़ते हैं।",
+                }.get(lang, "Let's continue from where we left off.")
+            else:
+                field, question = "consultation", consent_question
         elif not session.consultation_agreed:
             field, question = "consultation", consent_question
         elif not code:
@@ -1298,22 +1598,33 @@ class ConversationManager:
         session.user_transcription_task = None
         session.current_voice_turn_id += 1
         if session.consultation_agreed and not slots.get("is_submitted") and question != cancelled:
-            welcome += " " + {
-                "gu": "ચાલો, તમારી બુકિંગ આગળ વધારીએ.",
-                "hi": "चलिए, आपकी बुकिंग आगे बढ़ाते हैं।",
-            }.get(lang, "Let's continue your booking.")
+            welcome += " " + RESUME_CONTINUE.get(lang, RESUME_CONTINUE["en"])
         reply = f"{welcome} {question}"
         session.add_transcript_turn("model", reply)
         await self.send_json({
-            "type": "reply_complete", "botText": reply, "slots": dict(slots),
-            "turnId": session.current_voice_turn_id, "resumeSpeech": f"{welcome} {spoken_question or question}",
+            "type": "reply_complete",
+            "botText": reply,
+            "slots": session.get_frontend_slots(),
+            "userName": session.user_name,
+            "userConcern": session.user_concern,
+            "userProfession": getattr(session, "user_profession", "") or "",
+            "turnId": session.current_voice_turn_id,
+            "resumeSpeech": f"{welcome} {spoken_question or question}",
+            # Spoken as two clips: the welcome line is pre-generated (plays at once) while the question is generated
+            "resumeSpeechParts": [welcome, spoken_question or question],
         })
-        if self.gemini_client and session.gemini_ws and session.setup_complete_event.is_set():
-            await self.gemini_client.sync_slots_to_gemini()
+        if self.gemini_client and session.gemini_ws:
+            # The Live setup prompt was built when this browser connection opened, before the saved booking arrived
+            # ("Step 1: ask the name"). Restart the Live session so it is rebuilt with the restored memory + recap.
+            session.gemini_resumption_handle = None
+            try:
+                await session.gemini_ws.close()
+            except Exception:
+                pass
 
     def _append_profession_question(self, msg, lang):
         """After the booking ends (submitted or cancelled) the next question is the profession, if never asked."""
-        if getattr(self.session, "profession_done", False):
+        if getattr(self.session, "profession_done", False) or getattr(self.session, "user_profession", ""):
             return msg
         self.session.profession_done = True
         self.session.profession_asked = True
@@ -1486,6 +1797,7 @@ class ConversationManager:
         bs = self.session.booking_slots
         bs["country_code"] = code
         bs["country"] = cu.country_name(code)
+        self.session.remembered_country_code = code
         self.session.country_unclear = False
         print(f"[COUNTRY] Patient country set to {bs['country']} ({code})")
 
@@ -1693,6 +2005,16 @@ class ConversationManager:
         return True
 
     def update_session_memory(self, user_text="", history=None, data=None, *, voice_transcript_turn=None):
+        """Parses a turn for flow state and patient details. For a voice turn (speech-to-text caption, or Riya's
+        reply parsed as text) the patient details are read-only: in a voice call they come only from the values
+        Gemini passes to the booking tools, because the caption is often misheard (see session_manager)."""
+        if voice_transcript_turn is None:
+            return self._update_session_memory(user_text, history, data)
+        from voice_agent.ai.session_manager import caption_guard
+        with caption_guard():
+            return self._update_session_memory(user_text, history, data, voice_transcript_turn=voice_transcript_turn)
+
+    def _update_session_memory(self, user_text="", history=None, data=None, *, voice_transcript_turn=None):
         """Ultra-robust session memory tracking for patient name, city, doctor, concern, and phone."""
         import re
 
@@ -1714,7 +2036,7 @@ class ConversationManager:
                 session.decline_consultation()
                 return
             if session.consultation_declined:
-                if from_voice_transcript or not consultation_requested_in_text(user_text):
+                if not consultation_requested_in_text(user_text):
                     return
                 session.consultation_declined = False
                 session.consultation_agreed = True
@@ -1784,65 +2106,7 @@ class ConversationManager:
                     self.session.asking_for_field = "country" if from_voice_transcript and intl else "pincode"
 
         if data:
-            client_slots = data.get("slots")
-            if not isinstance(client_slots, dict):
-                client_slots = {}
-            if client_slots:
-                # ⚡ GUARD: Never blindly overwrite sensitive fields from frontend JS state.
-                # 'pincode', 'city', and 'doctor_name' are validated below via corpus checks.
-                # Allowing them through here causes stale JS-held values to resurrect after
-                # the bot explicitly cleared them (e.g. after a city edit).
-                # 'is_cancel' is server-owned: it is set only after a confirmed backend cancel.
-                _protected_slot_keys = {"pincode", "city", "doctor_name", "is_cancel", "country", "country_code"}
-                if intl or _is_intl(client_slots):
-                    _protected_slot_keys.add("phone")
-                for k, v in client_slots.items():
-                    if k in _protected_slot_keys:
-                        continue  # handled by validated paths below
-                    if v and str(v).lower() not in ["none", "null", "-", "--"]:
-                        self.session.booking_slots[k] = v
-                if client_slots.get("first_name") and not self.session.user_name:
-                    fn = client_slots.get("first_name")
-                    ln = client_slots.get("last_name", "")
-                    self.session.user_name = f"{fn} {ln}".strip() if (ln and ln != "-") else fn
-                if client_slots.get("message") and not self.session.user_concern:
-                    self.session.user_concern = client_slots.get("message")
-
-            client_name = data.get("userName")
-            if client_name and isinstance(client_name, str) and client_name.strip() and not self.session.user_name:
-                self.session.user_name = client_name.strip()
-                parts = client_name.strip().split()
-                self.session.booking_slots["first_name"] = parts[0]
-                if len(parts) > 1:
-                    self.session.booking_slots["last_name"] = " ".join(parts[1:])
-            client_concern = data.get("userConcern")
-            if client_concern and isinstance(client_concern, str) and client_concern.strip() and not self.session.user_concern:
-                self.session.user_concern = client_concern.strip()
-                self.session.booking_slots["message"] = client_concern.strip()
-            user_texts_in_hist = [get_turn_text(t) for t in (history or []) if t.get("role") in ["user", "client"]]
-            all_user_corpus = " ".join([user_text or ""] + user_texts_in_hist)
-            all_digits_corpus = "".join(filter(str.isdigit, all_user_corpus))
-
-            client_city = data.get("userCity")
-            restore_legacy_location = not (intl or _is_intl(client_slots))
-            if restore_legacy_location and client_city and isinstance(client_city, str) and client_city.strip() and not self.session.booking_slots.get("city"):
-                # Only accept if mentioned in conversation corpus
-                if client_city.lower() in all_user_corpus.lower():
-                    self.session.booking_slots["city"] = client_city.strip()
-            client_doc = data.get("userDoctor")
-            if restore_legacy_location and client_doc and isinstance(client_doc, str) and client_doc.strip() and not self.session.booking_slots.get("doctor_name"):
-                if client_doc.lower() in all_user_corpus.lower():
-                    self.session.booking_slots["doctor_name"] = client_doc.strip()
-            client_phone = data.get("userPhone")
-            if restore_legacy_location and client_phone and isinstance(client_phone, str) and client_phone.strip() and not self.session.booking_slots.get("phone"):
-                ph_d = "".join(filter(str.isdigit, client_phone))
-                if len(ph_d) == 10 and ph_d in all_digits_corpus:
-                    self.session.booking_slots["phone"] = client_phone.strip()
-            client_pincode = data.get("userPincode")
-            if restore_legacy_location and client_pincode and isinstance(client_pincode, str) and client_pincode.strip() and not self.session.booking_slots.get("pincode"):
-                pin_d = "".join(filter(str.isdigit, client_pincode))
-                if len(pin_d) == 6 and pin_d in all_digits_corpus:
-                    self.session.booking_slots["pincode"] = client_pincode.strip()
+            self.apply_frontend_slots(data, from_sync=False)
         all_cities = CERTIFIED_CITIES + UNSUPPORTED_CITIES
 
         interjections = [
@@ -2250,7 +2514,8 @@ class ConversationManager:
 
                     # Check explicit name in history only if name is missing
                     if not self.session.user_name:
-                        m_exp = re.search(r"(?:my name is|my full name is|myself|call me|i am|i'm|this is|મારું નામ|મારુ નામ|મારો નામ|મારી નામ|(?:maru|maro|maaru|mari|mera|meri|apna|majhe|amar)\s+(?:naam|nam|name|naav|nav|नाव|નામ|नाम)|maru naam|maro naam|maru nam|maro nam|नाम|मेरा नाम|mera naam|mera nam|नाव|माझे नाव|majhe nav|নাম|আমার নাম|amar naam|பெயர்|என் பெயர்|en peyar|పేరు|నా పేరు|naa peru|ಹೆಸರು|ನನ್ನ ಹೆಸರು|nanna hesaru|പേര്|എന്റെ പേര്|ente peru|ਨਾਮ|ਮੇਰਾ ਨਾਮ|mera naa|ਨਾਮ|ਮੋਰਾ ନਾਮ|mora nama)\s*[:：\-]?\s*([A-Za-z\u0A80-\u0AFF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0A00-\u0A7F\u0B00-\u0B7F\s]{2,60})", p, re.IGNORECASE)
+                        _hist_name_prefix = r"(?:my name is|my full name is|myself|call me|" if from_voice_transcript else r"(?:my name is|my full name is|myself|call me|i am|i'm|this is|"
+                        m_exp = re.search(_hist_name_prefix + r"મારું નામ|મારુ નામ|મારો નામ|મારી નામ|(?:maru|maro|maaru|mari|mera|meri|apna|majhe|amar)\s+(?:naam|nam|name|naav|nav|नाव|નામ|नाम)|maru naam|maro naam|maru nam|maro nam|नाम|मेरा नाम|mera naam|mera nam|नाव|माझे नाव|majhe nav|নাম|আমার নাম|amar naam|பெயர்|என் பெயர்|en peyar|పేరు|నా పేరు|naa peru|ಹೆಸರು|ನನ್ನ ಹೆಸರು|nanna hesaru|പേര്|എന്റെ പേര്|ente peru|ਨਾਮ|ਮੇਰਾ ਨਾਮ|mera naa|ਨਾਮ|ਮੋਰਾ ନਾਮ|mora nama)\s*[:：\-]?\s*([A-Za-z\u0A80-\u0AFF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0A00-\u0A7F\u0B00-\u0B7F\s]{2,60})", p, re.IGNORECASE)
                         if m_exp:
                             cand_full = m_exp.group(1).strip()
                             cand_splits = re.split(r"(?:my name is|maru naam|maro naam|mera naam|mera nam|મારું નામ|મારુ નામ|મારો નામ|मेरा नाम|नाव|नाम|name)", cand_full, flags=re.IGNORECASE)
@@ -2812,14 +3077,20 @@ class ConversationManager:
                     else:
                         self.session.last_uncertified_doctor = None
 
-            # Name extraction: Check explicit name statements first (ALWAYS extracted regardless of prior name)
-            m_exp = re.search(r"(?:my name is|my full name is|myself|call me|i am|i'm|this is|મારું નામ|મારુ નામ|મારો નામ|મારી નામ|(?:maru|maro|maaru|mari|mera|meri|apna|majhe|amar)\s+(?:naam|nam|name|naav|nav|नाव|નામ|नाम)|maru naam|maro naam|maru nam|maro nam|नाम|मेरा नाम|mera naam|mera nam|नाव|माझे नाव|majhe nav|নাম|আমার নাম|amar naam|பெயர்|என் பெயர்|en peyar|పేరు|నా పేరు|naa peru|ಹೆಸರು|ನನ್ನ ಹೆಸರು|nanna hesaru|പേര്|എന്റെ പേര്|ente peru|ਨਾਮ|ਮੇਰਾ ਨਾਮ|mera naa|ਨਾਮ|ਮੋਰਾ ਨਾਮ|mora nama)\s*[:：\-]?\s*([A-Za-z\u0A80-\u0AFF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0A00-\u0A7F\u0B00-\u0B7F\s]{2,60})", text, re.IGNORECASE)
+            # Name extraction: Voice ASR uses strict intro patterns and never overwrites an existing name unless explicitly edited.
+            _voice_explicit_name_pat = r"(?:my name is|my full name is|myself|call me|મારું નામ|મારુ નામ|મારો નામ|મારી નામ|(?:maru|maro|maaru|mari|mera|meri|apna|majhe|amar)\s+(?:naam|nam|name|naav|nav|नाव|નામ|नाम)|maru naam|maro naam|maru nam|maro nam|नाम|मेरा नाम|mera naam|mera nam|नाव|माझे नाव|majhe nav|নাম|আমার নাম|amar naam|பெயர்|என் பெயர்|en peyar|పేరు|నా పేరు|naa peru|ಹೆಸರು|ನನ್ನ ಹೆಸರು|nanna hesaru|പേര്|എന്റെ പേര്|ente peru|ਨਾਮ|ਮੇਰਾ ਨਾਮ|mera naa|ਨਾਮ|ਮੋਰਾ ਨਾਮ|mora nama)\s*[:：\-]?\s*([A-Za-z\u0A80-\u0AFF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0A00-\u0A7F\u0B00-\u0B7F\s]{2,60})"
+            _full_explicit_name_pat = r"(?:my name is|my full name is|myself|call me|i am|i'm|this is|મારું નામ|મારુ નામ|મારો નામ|મારી નામ|(?:maru|maro|maaru|mari|mera|meri|apna|majhe|amar)\s+(?:naam|nam|name|naav|nav|नाव|નામ|नाम)|maru naam|maro naam|maru nam|maro nam|नाम|मेरा नाम|mera naam|mera nam|नाव|माझे नाव|majhe nav|নাম|আমার নাম|amar naam|பெயர்|என் பெயர்|en peyar|పేరు|నా పేరు|naa peru|ಹೆಸರು|ನನ್ನ ಹೆಸರು|nanna hesaru|പേര്|എന്റെ പേര്|ente peru|ਨਾਮ|ਮੇਰਾ ਨਾਮ|mera naa|ਨਾਮ|ਮੋਰਾ ਨਾਮ|mora nama)\s*[:：\-]?\s*([A-Za-z\u0A80-\u0AFF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0A00-\u0A7F\u0B00-\u0B7F\s]{2,60})"
+            m_exp = re.search(_voice_explicit_name_pat if from_voice_transcript else _full_explicit_name_pat, text, re.IGNORECASE)
+            explicit_name_edit = False
             if not m_exp:
                 m_exp = re.search(r"(?:change|update|badlo|badli|badlavu|correct)\s+(?:my\s+)?(?:name|naam|નામ|नाम)\s+(?:to|se|ma|karine)?\s*([A-Za-z\u0A80-\u0AFF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0A00-\u0A7F\u0B00-\u0B7F\s]{2,40})", text, re.IGNORECASE)
+                explicit_name_edit = bool(m_exp)
             if not m_exp:
                 m_exp = re.search(r"(?:maare|mare|maru|maaru|mari|mane|mujhe|mera)\s+(?:naam|name|નામ|नाम)\s+([A-Za-z\u0A80-\u0AFF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0A00-\u0A7F\u0B00-\u0B7F\s]{2,40})\s+(?:change|update|badlavvu|badlavu|badli|badlo|karvu|karvo|karo|rakhvu|rakhvo|kardo)", text, re.IGNORECASE)
+                explicit_name_edit = bool(m_exp)
             if not m_exp:
                 m_exp = re.search(r"\b(?:my name is only|it'?s only|my name is actually|actually my name is|correct name is|my full name is)\s+([A-Za-z\u0A80-\u0AFF\u0900-\u097F\u0980-\u09FF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0A00-\u0A7F\u0B00-\u0B7F\s]{2,40})", text, re.IGNORECASE)
+                explicit_name_edit = bool(m_exp)
 
             if not m_exp:
                 # Handles: "[Name] maru naam chhe", "[Name] mera naam hai"
@@ -2831,7 +3102,7 @@ class ConversationManager:
                         cand_full = raw_cand
                         m_exp = True
 
-            if m_exp:
+            if m_exp and (not from_voice_transcript or not self.session.user_name or explicit_name_edit):
                 if not isinstance(m_exp, bool):
                     cand_full = m_exp.group(1).strip()
                 cand_splits = re.split(r"(?:my name is|maru naam|maro naam|mera naam|mera nam|મારું નામ|મારુ નામ|મારો નામ|मेरा नाम|नाव|नाम|name)", cand_full, flags=re.IGNORECASE)
@@ -2857,7 +3128,7 @@ class ConversationManager:
                             self.session.booking_slots["is_submitted"] = False
                             self.session.slot_just_updated = True
                             self.session.asking_for_field = None
-            elif is_update_intent and is_name_edit_req:
+            elif not m_exp and is_update_intent and is_name_edit_req:
                 # User wants to update name but hasn't given the name yet
                 self.session.user_name = ""
                 self.session.booking_slots["first_name"] = ""
@@ -2865,8 +3136,8 @@ class ConversationManager:
                 self.session.booking_slots["is_submitted"] = False
                 self.session.slot_just_updated = False
                 self.session.asking_for_field = "name"
-            else:
-                # Bare name detection: ONLY allowed if patient's name is NOT already known, OR if patient is in explicit name edit mode!
+            elif not m_exp and not from_voice_transcript:
+                # Bare name detection: ONLY allowed in typed input when patient's name is NOT already known, OR if patient is in explicit name edit mode!
                 user_name_already_known = bool(self.session.user_name and self.session.booking_slots.get("first_name"))
                 asking_f = getattr(self.session, 'asking_for_field', None)
                 is_name_edit_active = (asking_f == "name" or is_name_edit_req)
@@ -2911,16 +3182,15 @@ class ConversationManager:
                     self.session.name_confirmed = True
 
             concern = extract_dental_concern(text)
-            # Only when no concern is known yet: Riya's consultation offer ("...તમને દાંતમાં દુખાવો છે. શું હું ... બુક કરું?")
-            # also matches the concern-question pattern, and the patient's "करू ने" (yes) then replaced the real concern
-            if not concern and not (self.session.user_concern or self.session.booking_slots.get("message")) \
+            # Raw fallback concern capture is typed-only (Voice ASR captions must never overwrite/poison concern).
+            if not from_voice_transcript and not concern and not (self.session.user_concern or self.session.booking_slots.get("message")) \
                     and locals().get('last_model_asked_concern') and len(text.strip()) >= 3 and not is_update_intent and not is_affirmative_submit(text):
                 # Fallback: User directly answered Riya's question asking what dental concern or smile goal they have
                 t_lower = text.lower().strip()
                 if not any(k in t_lower for k in ["naam", "name", "dr", "doctor", "submit", "cancel", "pincode"]):
                     concern = text.strip()
 
-            if concern:
+            if concern and (not from_voice_transcript or not (self.session.user_concern or self.session.booking_slots.get("message")) or is_concern_edit_req):
                 # Riya no longer asks "your name is X, right?"; moving on to the concern accepts the name
                 if self.session.user_name:
                     self.session.name_confirmed = True
@@ -2930,7 +3200,7 @@ class ConversationManager:
                     self.session.booking_slots["is_submitted"] = False
                     self.session.slot_just_updated = True
                     self.session.asking_for_field = None
-            elif is_update_intent and is_concern_edit_req:
+            elif not concern and is_update_intent and is_concern_edit_req:
                 self.session.booking_slots["message"] = ""
                 self.session.user_concern = ""
                 self.session.booking_slots["is_submitted"] = False
@@ -2984,14 +3254,48 @@ class ConversationManager:
                 "founder", "businessman", "business woman", "student", "housewife", "homemaker", "designer",
                 "manager", "banker", "model", "actor", "actress", "photographer"
             ]
+            indic_professions = {
+                "इंजीनियर": "Engineer", "एआई इंजीनियर": "AI Engineer", "सॉफ्टवेयर इंजीनियर": "Software Engineer",
+                "डॉक्टर": "Doctor", "वकील": "Lawyer", "टीचर": "Teacher", "शिक्षक": "Teacher",
+                "प्रोफेसर": "Professor", "बिजनेसमैन": "Businessman", "बिजनेस": "Business",
+                "स्टूडेंट": "Student", "विद्यार्थी": "Student", "अकाउंटेंट": "Accountant",
+                "डिजाइनर": "Designer", "नर्स": "Nurse", "गृहिणी": "Homemaker", "हाउसवाइफ": "Housewife",
+                "એન્જિનિયર": "Engineer", "સોફ્ટવેર એન્જિનિયર": "Software Engineer",
+                "ડૉક્ટર": "Doctor", "ડોક્ટર": "Doctor", "વકીલ": "Lawyer", "શિક્ષક": "Teacher", "ટીચર": "Teacher",
+                "પ્રોફેસર": "Professor", "બિઝનેસમેન": "Businessman", "બિઝનેસ": "Business",
+                "સ્ટુડન્ટ": "Student", "વિદ્યાર્થી": "Student", "અકાઉન્ટન્ટ": "Accountant",
+                "ડિઝાઇનર": "Designer", "નર્સ": "Nurse", "ગૃહિણી": "Homemaker", "હાઉસવાઇફ": "Housewife",
+            }
             ut_low = str(user_text or "").lower()
-            if any(j in ut_low for j in prof_jobs) and any(w in ut_low for w in ["i am", "i'm", "im", "hoon", "hu", "chu", "chhu", "me", "main", "maro", "mera"]):
+            asked_prof_last = text_asks_profession(last_model_turn_text)
+            has_prof_intro = bool(re.search(r"\b(i am|i'm|im|myself|i work as|my profession is|by profession|hoon|hu|chu|chhu|main|maro|mera|maru)\b", ut_low))
+            is_booking_doctor_mention = bool(re.search(r"\b(book|appointment|consult|nearest|usd|authorised|authorized|certified|list|smile designer|which doctor|want a doctor|need a doctor|looking for)\b", ut_low))
+            captured_prof = ""
+            for indic_k, indic_v in indic_professions.items():
+                if indic_k in (user_text or "") and (has_prof_intro or asked_prof_last):
+                    if indic_v == "Doctor" and (is_booking_doctor_mention and not asked_prof_last):
+                        continue
+                    captured_prof = indic_v
+                    break
+            if not captured_prof and (has_prof_intro or asked_prof_last):
+                for j in prof_jobs:
+                    if j in ("doctor", "dentist"):
+                        if not asked_prof_last and (is_booking_doctor_mention or not re.search(rf"\b(?:i am|i'm|im|myself|i work as|my profession is|by profession)\s+(?:a|an)?\s*{j}\b|\b{j}\s+(?:hoon|hu|chu|chhu)\b", ut_low)):
+                            continue
+                    if j == "designer" and "smile designer" in ut_low:
+                        continue
+                    if j == "sales" and not (asked_prof_last or re.search(r"\b(?:work in|in)\s+sales\b|\bsales\s+(?:executive|manager|person|rep|representative|hoon|hu|chu|chhu)\b", ut_low)):
+                        continue
+                    m_j = re.search(rf"\b((?:(?:ai|software|civil|mechanical|electrical|computer|it|data|web|mobile|graphic|interior|fashion|school|college|chartered)\s+)?{re.escape(j)})\b", ut_low)
+                    if m_j:
+                        raw_p = m_j.group(1).strip()
+                        captured_prof = "CA" if raw_p == "ca" else " ".join(w.upper() if w in ("ai", "it", "ca") else w.capitalize() for w in raw_p.split())
+                        break
+            if captured_prof:
+                self.session.user_profession = captured_prof
                 self.session.profession_asked = True
-                # Whole words only: substrings ('ca' in 'canceling', 'me' in 'appointment') are not a profession
-                if any(re.search(rf"\b{re.escape(j)}\b", ut_low) for j in prof_jobs) and \
-                        re.search(r"\b(i am|i'm|im|hoon|hu|chu|chhu|main|maro|mera)\b", ut_low):
-                    self.session.profession_done = True
-                    self.session.profession_prompt_pending = False
+                self.session.profession_done = True
+                self.session.profession_prompt_pending = False
             # profession_done = the question was really asked (unlike profession_asked, which also suppresses it)
             if history and isinstance(history, list):
                 for h in history:
@@ -3116,6 +3420,8 @@ class ConversationManager:
             active_memory += f"\n- CURRENT PATIENT NAME: {self.session.user_name} (First Name: {self.session.booking_slots.get('first_name')}, Last Name: {ln_disp}, Confirmed: {getattr(self.session, 'name_confirmed', False)})"
         else:
             active_memory += "\n- CURRENT PATIENT NAME: Unknown (User has not provided their name yet. Never guess or hallucinate a name. Ask for their name if needed)."
+        if getattr(self.session, "user_profession", ""):
+            active_memory += f"\n- CURRENT PATIENT PROFESSION: {self.session.user_profession}"
 
         patient_city = self.session.booking_slots.get("city")
         if patient_city:
@@ -3209,7 +3515,7 @@ class ConversationManager:
             speech_text = format_state_to_city_speech(st, user_lang)
             _turn = self.session.current_voice_turn_id
             _tag = detect_best_tag(user_text, speech_text)
-            await self.send_json({"type": "sync_slots", "slots": self.session.booking_slots})
+            await self.send_json({"type": "sync_slots", **self._slot_payload_fields()})
             await self.send_json({"type": "bot_text_chunk", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({"type": "bot_spoken_text", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({
@@ -3218,13 +3524,7 @@ class ConversationManager:
                 "botText": speech_text,
                 "tag": _tag,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": "",
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone"),
-                "userPincode": self.session.booking_slots.get("pincode")
+                **self._slot_payload_fields(userCity="")
             })
             self.session.add_transcript_turn("model", speech_text)
             print(f"[STATE-CLARIFICATION-SENT] Sent directly: {speech_text[:100]}")
@@ -3239,7 +3539,7 @@ class ConversationManager:
             speech_text = format_city_updated_speech(active_c, user_lang)
             _turn = self.session.current_voice_turn_id
             _tag = detect_best_tag(user_text, speech_text)
-            await self.send_json({"type": "sync_slots", "slots": self.session.booking_slots})
+            await self.send_json({"type": "sync_slots", **self._slot_payload_fields()})
             await self.send_json({"type": "bot_text_chunk", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({"type": "bot_spoken_text", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({
@@ -3248,13 +3548,7 @@ class ConversationManager:
                 "botText": speech_text,
                 "tag": _tag,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone"),
-                "userPincode": ""
+                **self._slot_payload_fields(userPincode="")
             })
             self.session.add_transcript_turn("model", speech_text)
             print(f"[CITY-UPDATED-SENT] Sent directly: {speech_text[:100]}")
@@ -3268,7 +3562,7 @@ class ConversationManager:
             speech_text = format_invalid_pincode_speech(bad_pin, user_lang)
             _turn = self.session.current_voice_turn_id
             _tag = detect_best_tag(user_text, speech_text)
-            await self.send_json({"type": "sync_slots", "slots": self.session.booking_slots})
+            await self.send_json({"type": "sync_slots", **self._slot_payload_fields()})
             await self.send_json({"type": "bot_text_chunk", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({"type": "bot_spoken_text", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({
@@ -3277,13 +3571,7 @@ class ConversationManager:
                 "botText": speech_text,
                 "tag": _tag,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone"),
-                "userPincode": ""
+                **self._slot_payload_fields(userPincode="")
             })
             self.session.add_transcript_turn("model", speech_text)
             print(f"[PINCODE-INVALID-SENT] Sent directly: {speech_text[:100]}")
@@ -3297,7 +3585,7 @@ class ConversationManager:
             speech_text = format_invalid_phone_speech(bad_ph, user_lang)
             _turn = self.session.current_voice_turn_id
             _tag = detect_best_tag(user_text, speech_text)
-            await self.send_json({"type": "sync_slots", "slots": self.session.booking_slots})
+            await self.send_json({"type": "sync_slots", **self._slot_payload_fields()})
             await self.send_json({"type": "bot_text_chunk", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({"type": "bot_spoken_text", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({
@@ -3306,13 +3594,7 @@ class ConversationManager:
                 "botText": speech_text,
                 "tag": _tag,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone"),
-                "userPincode": self.session.booking_slots.get("pincode")
+                **self._slot_payload_fields()
             })
             self.session.add_transcript_turn("model", speech_text)
             print(f"[PHONE-INVALID-SENT] Sent directly: {speech_text[:100]}")
@@ -3341,7 +3623,7 @@ class ConversationManager:
                 self.session.asking_for_field = "country"
             _turn = self.session.current_voice_turn_id
             _tag = detect_best_tag(user_text, speech_text)
-            await self.send_json({"type": "sync_slots", "slots": self.session.booking_slots})
+            await self.send_json({"type": "sync_slots", **self._slot_payload_fields()})
             await self.send_json({"type": "bot_text_chunk", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({"type": "bot_spoken_text", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({
@@ -3350,13 +3632,7 @@ class ConversationManager:
                 "botText": speech_text,
                 "tag": _tag,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone"),
-                "userPincode": self.session.booking_slots.get("pincode")
+                **self._slot_payload_fields()
             })
             self.session.add_transcript_turn("model", speech_text)
             print(f"[INTL-SENT:{intl_key or 'country_unclear'}] {speech_text[:100]}")
@@ -3370,7 +3646,7 @@ class ConversationManager:
             speech_text = format_city_confirm_speech(p_pin, p_cit, user_lang)
             _turn = self.session.current_voice_turn_id
             _tag = detect_best_tag(user_text, speech_text)
-            await self.send_json({"type": "sync_slots", "slots": self.session.booking_slots})
+            await self.send_json({"type": "sync_slots", **self._slot_payload_fields()})
             await self.send_json({"type": "bot_text_chunk", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({"type": "bot_spoken_text", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({
@@ -3379,13 +3655,7 @@ class ConversationManager:
                 "botText": speech_text,
                 "tag": _tag,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": p_cit,
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone"),
-                "userPincode": p_pin
+                **self._slot_payload_fields(userCity=p_cit, userPincode=p_pin)
             })
             self.session.add_transcript_turn("model", speech_text)
             print(f"[CITY-CONFIRM-SENT] Sent directly: {speech_text[:100]}")
@@ -3401,7 +3671,7 @@ class ConversationManager:
             speech_text = format_city_pincode_mismatch_speech(m_city, m_pin, m_det, user_lang)
             _turn = self.session.current_voice_turn_id
             _tag = detect_best_tag(user_text, speech_text)
-            await self.send_json({"type": "sync_slots", "slots": self.session.booking_slots})
+            await self.send_json({"type": "sync_slots", **self._slot_payload_fields()})
             await self.send_json({"type": "bot_text_chunk", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({"type": "bot_spoken_text", "text": speech_text, "tag": _tag, "turnId": _turn})
             await self.send_json({
@@ -3410,13 +3680,7 @@ class ConversationManager:
                 "botText": speech_text,
                 "tag": _tag,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone"),
-                "userPincode": ""
+                **self._slot_payload_fields(userPincode="")
             })
             self.session.add_transcript_turn("model", speech_text)
             print(f"[PINCODE-MISMATCH-SENT] Sent directly: {speech_text[:100]}")
@@ -3445,7 +3709,7 @@ class ConversationManager:
                 self.session.asking_for_field = "doctor_selection"
                 _turn = self.session.current_voice_turn_id
                 _tag = detect_best_tag(user_text, speech_text)
-                await self.send_json({"type": "sync_slots", "slots": self.session.booking_slots})
+                await self.send_json({"type": "sync_slots", **self._slot_payload_fields()})
                 await self.send_json({"type": "bot_text_chunk", "text": speech_text, "tag": _tag, "turnId": _turn})
                 await self.send_json({"type": "bot_spoken_text", "text": speech_text, "tag": _tag, "turnId": _turn})
                 await self.send_json({
@@ -3454,13 +3718,7 @@ class ConversationManager:
                     "botText": speech_text,
                     "tag": _tag,
                     "totalChunks": 1,
-                    "slots": dict(self.session.booking_slots),
-                    "userName": self.session.user_name,
-                    "userConcern": self.session.user_concern,
-                    "userCity": self.session.booking_slots.get("city"),
-                    "userDoctor": self.session.booking_slots.get("doctor_name"),
-                    "userPhone": self.session.booking_slots.get("phone"),
-                    "userPincode": self.session.booking_slots.get("pincode")
+                    **self._slot_payload_fields()
                 })
                 self.session.add_transcript_turn("model", speech_text)
                 print(f"[TRAVEL-DENTIST-SENT] Sent directly: {speech_text[:100]}")
@@ -3531,7 +3789,7 @@ class ConversationManager:
                 self.session.asking_for_field = "doctor_selection"
                 _turn = self.session.current_voice_turn_id
                 _tag = detect_best_tag(user_text, speech_text)
-                await self.send_json({"type": "sync_slots", "slots": self.session.booking_slots})
+                await self.send_json({"type": "sync_slots", **self._slot_payload_fields()})
                 await self.send_json({"type": "bot_text_chunk", "text": speech_text, "tag": _tag, "turnId": _turn})
                 await self.send_json({"type": "bot_spoken_text", "text": speech_text, "tag": _tag, "turnId": _turn})
                 await self.send_json({
@@ -3540,13 +3798,7 @@ class ConversationManager:
                     "botText": speech_text,
                     "tag": _tag,
                     "totalChunks": 1,
-                    "slots": dict(self.session.booking_slots),
-                    "userName": self.session.user_name,
-                    "userConcern": self.session.user_concern,
-                    "userCity": self.session.booking_slots.get("city"),
-                    "userDoctor": self.session.booking_slots.get("doctor_name"),
-                    "userPhone": self.session.booking_slots.get("phone"),
-                    "userPincode": active_pin
+                    **self._slot_payload_fields(userPincode=active_pin)
                 })
                 self.session.add_transcript_turn("model", speech_text)
                 print(f"[DENTIST-SENT] Sent directly: {speech_text[:100]}")
@@ -3811,7 +4063,7 @@ class ConversationManager:
         active_memory += f"\n- STEP-BY-STEP ONE-QUESTION-AT-A-TIME DIRECTIVE:\n{next_step_instruction}\n(CRITICAL: Never re-ask details already confirmed. Ask ONLY the single missing step)."
 
         user_turn_count = len([h for h in (history or []) if isinstance(h, dict) and h.get("role") in ["user", "model", "assistant"]]) // 2
-        if getattr(self.session, "profession_asked", False):
+        if getattr(self.session, "profession_asked", False) or getattr(self.session, "profession_done", False) or getattr(self.session, "user_profession", ""):
             active_memory += (
                 "\n- 🚨 CRITICAL ONE-TIME PROFESSION RULE: The user's profession has ALREADY been asked or discussed! "
                 "You are STRICTLY FORBIDDEN from asking 'what is your profession?' or 'what do you do for work?' again! "
@@ -3833,11 +4085,13 @@ class ConversationManager:
 
         await self.send_json({
             "type": "sync_slots",
-            "slots": self.session.booking_slots
+            "slots": self.session.get_frontend_slots(),
+            "userProfession": getattr(self.session, "user_profession", "") or "",
         })
 
         # ⚡ Patient declined the booking and was never asked the profession -> ask it now (sent directly) ⚡
         if getattr(self.session, "profession_prompt_pending", False) and not getattr(self.session, "profession_done", False) \
+                and not getattr(self.session, "user_profession", "") \
                 and not is_cancel_submit(user_text, self.session):
             self.session.profession_prompt_pending = False
             self.session.profession_done = True
@@ -3852,12 +4106,7 @@ class ConversationManager:
                 "botText": prof_text,
                 "tag": None,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone")
+                **self._slot_payload_fields()
             })
             self.session.add_transcript_turn("model", prof_text)
             print(f"[PROFESSION-SENT] Patient declined booking -> asked profession: {prof_text}")
@@ -3913,9 +4162,9 @@ class ConversationManager:
         if self.session.booking_slots.get("doctor_name"):
             try:
                 from voice_agent.services.appointment_service import is_matched_doctor
-                matched = is_matched_doctor(self.session.booking_slots["doctor_name"], city=self.session.booking_slots.get("city"))
+                matched = is_matched_doctor(self.session.booking_slots["doctor_name"], city=self.session.booking_slots.get("city"), preferred=self.session.recommended_dentists)
                 if not matched:
-                    matched = is_matched_doctor(self.session.booking_slots["doctor_name"], city=None)
+                    matched = is_matched_doctor(self.session.booking_slots["doctor_name"], city=None, preferred=self.session.recommended_dentists)
                 if matched:
                     self.session.booking_slots["doctor_name"] = matched
                 else:
@@ -3995,12 +4244,7 @@ class ConversationManager:
                 "botText": missing_msg,
                 "tag": None,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone")
+                **self._slot_payload_fields()
             })
             return
 
@@ -4032,12 +4276,7 @@ class ConversationManager:
                 "botText": already_cancel_msg,
                 "tag": None,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone")
+                **self._slot_payload_fields()
             })
             return
 
@@ -4084,12 +4323,7 @@ class ConversationManager:
                 "botText": confirm_msg,
                 "tag": None,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone")
+                **self._slot_payload_fields()
             })
             return
 
@@ -4143,12 +4377,7 @@ class ConversationManager:
                         "botText": missing_msg,
                         "tag": None,
                         "totalChunks": 1,
-                        "slots": dict(self.session.booking_slots),
-                        "userName": self.session.user_name,
-                        "userConcern": self.session.user_concern,
-                        "userCity": self.session.booking_slots.get("city"),
-                        "userDoctor": self.session.booking_slots.get("doctor_name"),
-                        "userPhone": self.session.booking_slots.get("phone")
+                        **self._slot_payload_fields()
                     })
                     return
 
@@ -4201,12 +4430,7 @@ class ConversationManager:
                     "botText": missing_msg,
                     "tag": None,
                     "totalChunks": 1,
-                    "slots": dict(self.session.booking_slots),
-                    "userName": self.session.user_name,
-                    "userConcern": self.session.user_concern,
-                    "userCity": self.session.booking_slots.get("city"),
-                    "userDoctor": self.session.booking_slots.get("doctor_name"),
-                    "userPhone": self.session.booking_slots.get("phone")
+                    **self._slot_payload_fields()
                 })
                 return
 
@@ -4254,7 +4478,7 @@ class ConversationManager:
                 
                 await self.send_json({
                     "type": "sync_slots",
-                    "slots": self.session.booking_slots
+                    **self._slot_payload_fields()
                 })
             
             if is_cancel:
@@ -4284,12 +4508,7 @@ class ConversationManager:
                 "botText": confirm_msg,
                 "tag": None,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone")
+                **self._slot_payload_fields()
             })
             return
 
@@ -4308,12 +4527,7 @@ class ConversationManager:
                 "botText": _dentist_direct,
                 "tag": _tag,
                 "totalChunks": 1,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone")
+                **self._slot_payload_fields()
             })
             self.session.add_transcript_turn("model", _dentist_direct)
             print(f"[DENTIST-FASTPATH] Sent directly to client: {_dentist_direct[:80]}...")
@@ -4406,7 +4620,7 @@ class ConversationManager:
                                                                     self.session.booking_slots["api_id"] = res["details"]["api_id"]
                                                             await self.send_json({
                                                                 "type": "sync_slots",
-                                                                "slots": self.session.booking_slots
+                                                                **self._slot_payload_fields()
                                                             })
                                                             confirm_msg = self._append_profession_question(confirm_msg, user_lang)
                                                             full_text = confirm_msg
@@ -4489,7 +4703,7 @@ class ConversationManager:
                         "en": f"I understand you are experiencing {cn or 'dental concern'}, {display_name}. Would you like me to help book a consultation appointment with our USD Authorised Smile Designer for this?"
                     }
                     full_text = gate_msgs.get(user_lang, gate_msgs["en"])
-            elif not getattr(self.session, 'profession_asked', False):
+            elif not getattr(self.session, 'profession_asked', False) and not getattr(self.session, 'user_profession', ''):
                 self.session.profession_asked = True
                 self.session.profession_done = True
                 prof_msgs = {
@@ -4620,7 +4834,7 @@ class ConversationManager:
                         self.session.booking_slots["message"] = self.session.user_concern
                     await self.send_json({
                         "type": "sync_slots",
-                        "slots": self.session.booking_slots
+                        **self._slot_payload_fields()
                     })
 
         # ⚡ Post-Generation Cancellation & Submission Safety Net in Chat Mode ⚡
@@ -4657,7 +4871,7 @@ class ConversationManager:
                                 self.session.booking_slots["api_id"] = c_res["details"]["api_id"]
                         await self.send_json({
                             "type": "sync_slots",
-                            "slots": self.session.booking_slots
+                            **self._slot_payload_fields()
                         })
                         print(f"[INFO] Post-generation Chat Mode appointment cancelled: {cancel_args}")
                 except Exception as ce:
@@ -4699,12 +4913,7 @@ class ConversationManager:
             "text": clean_text or full_text,
             "tag": final_tag,
             "turnId": self.session.current_voice_turn_id,
-            "slots": dict(self.session.booking_slots),
-            "userName": self.session.user_name,
-            "userConcern": self.session.user_concern,
-            "userCity": self.session.booking_slots.get("city"),
-            "userDoctor": self.session.booking_slots.get("doctor_name"),
-            "userPhone": self.session.booking_slots.get("phone")
+            **self._slot_payload_fields()
         })
         if user_text and user_text != "Hello":
             self.session.add_transcript_turn("user", user_text)
@@ -4717,12 +4926,7 @@ class ConversationManager:
             "botText": clean_text or full_text,
             "tag": final_tag,
             "totalChunks": 1,
-            "slots": dict(self.session.booking_slots),
-            "userName": self.session.user_name,
-            "userConcern": self.session.user_concern,
-            "userCity": self.session.booking_slots.get("city"),
-            "userDoctor": self.session.booking_slots.get("doctor_name"),
-            "userPhone": self.session.booking_slots.get("phone")
+            **self._slot_payload_fields()
         })
 
     async def handle_client_json(self, data, system_prompt):
@@ -4740,6 +4944,10 @@ class ConversationManager:
             await self.resume_booking(data)
             return
         
+        if msg_type in ("sync_frontend_slots", "restore_slots"):
+            await self.handle_frontend_slot_sync(data)
+            return
+
         if msg_type == 'start_of_speech':
             self.session.vad_state.is_speaking = True
             await self.send_json({"type": "user_speaking_status", "is_speaking": True})
@@ -4766,14 +4974,30 @@ class ConversationManager:
             self.session.latest_client_is_voice_mode = data.get("isVoiceMode") != False
             
             # If starting a fresh call, reset all previous memory cleanly
-            if "SYSTEM INSTRUCTION: Start the conversation" in self.session.latest_typed_user_text:
+            is_fresh_start = "SYSTEM INSTRUCTION: Start the conversation" in self.session.latest_typed_user_text
+            if is_fresh_start:
                 self.session.gemini_resumption_handle = None
                 self.session.user_name = ""
+                self.session.name_confirmed = False
                 self.session.user_concern = ""
+                self.session.user_profession = ""
+                self.session.profession_asked = False
+                self.session.profession_done = False
+                self.session.profession_prompt_pending = False
+                self.session.consultation_agreed = False
+                self.session.consultation_offered = False
+                self.session.consultation_declined = False
+                self.session.asking_for_field = None
+                self.session.last_synced_slot_summary = None
+                self.session.last_review_summary_slots = {}
+                self.session.last_review_summary_text = ""
+                self.session.remembered_country_code = ""
+                self.session.resume_recap = ""
                 self.session.booking_slots = {
                     "first_name": "", "last_name": "", "email": "--",
-                    "phone": "", "city": "", "pincode": "", "message": "", "doctor_name": "",
-                    "is_booking_active": False, "is_submitted": False
+                    "phone": "", "city": "", "pincode": "", "country": "", "country_code": "",
+                    "message": "", "doctor_name": "", "is_booking_active": False, "is_submitted": False,
+                    "submission_id": None
                 }
             
             # Frontend control prompts (silence nudge, reconnect, greeting) are not patient speech:
@@ -4781,7 +5005,7 @@ class ConversationManager:
             is_system_instruction = self.session.latest_typed_user_text.strip().startswith("SYSTEM INSTRUCTION")
             # Worker thread: slot parsing can make blocking postal/dentist API calls
             if is_system_instruction:
-                await asyncio.to_thread(self.update_session_memory, "", self.session.latest_client_history, data)
+                await asyncio.to_thread(self.update_session_memory, "", self.session.latest_client_history, None if is_fresh_start else data)
             else:
                 await self._update_typed_booking(self.session.latest_typed_user_text, self.session.latest_client_history, data)
 
@@ -4873,18 +5097,22 @@ class ConversationManager:
                     elif not self.session.booking_slots.get("is_submitted"):
                         active_mem_lines.append(f"- CURRENT SEQUENTIAL STEP (MANDATORY): Step 6 (Review Summary). Present confirmed details in full 6 lines and ask: 'Please say submit to submit this appointment request to our clinic team, or say cancel to cancel it.'")
 
-                    if getattr(self.session, "profession_asked", False) or getattr(self.session, "consultation_agreed", False) or self.session.booking_slots.get("city"):
+                    if getattr(self.session, "profession_asked", False) or getattr(self.session, "profession_done", False) or getattr(self.session, "user_profession", "") or getattr(self.session, "consultation_agreed", False) or self.session.booking_slots.get("city"):
                         active_mem_lines.append("- PROFESSION INQUIRY STRICTLY FORBIDDEN: Profession was already asked or booking flow is active. You are STRICTLY FORBIDDEN from asking 'what is your profession?', 'what do you do for work?', or 'about your work' under ANY circumstance!")
                     active_mem_lines.append("- ONE QUESTION PER REPLY (ABSOLUTE): Your reply may contain only ONE question. Never combine two asks (e.g. name confirmation + concern, concern + consultation offer, city confirmation + profession, dentist names + phone number).")
 
                     if self.session.user_name:
                         active_mem_lines.append(f"- Confirmed Patient Name: {self.session.user_name}")
+                    if getattr(self.session, "user_profession", ""):
+                        active_mem_lines.append(f"- Confirmed Patient Profession: {self.session.user_profession}")
+                    if self.session.booking_slots.get("country"):
+                        active_mem_lines.append(f"- Confirmed Country: {self.session.booking_slots.get('country')} ({self.session.booking_slots.get('country_code') or ''})")
                     if self.session.booking_slots.get("city"):
                         active_mem_lines.append(f"- Confirmed City: {self.session.booking_slots.get('city')}")
                     if self.session.booking_slots.get("pincode"):
-                        active_mem_lines.append(f"- Confirmed 6-digit Pincode: {self.session.booking_slots.get('pincode')}")
+                        active_mem_lines.append(f"- Confirmed Pincode: {self.session.booking_slots.get('pincode')}")
                     if self.session.booking_slots.get("phone"):
-                        active_mem_lines.append(f"- Confirmed 10-digit Phone: {self.session.booking_slots.get('phone')}")
+                        active_mem_lines.append(f"- Confirmed Phone: {self.session.booking_slots.get('phone')}")
                     if self.session.booking_slots.get("doctor_name"):
                         active_mem_lines.append(f"- Confirmed Doctor: {self.session.booking_slots.get('doctor_name')}")
                     pin_str = str(self.session.booking_slots.get("pincode") or "").strip()
@@ -4981,12 +5209,7 @@ class ConversationManager:
         await self.send_json({
             "type": "user_spoken_text",
             "text": text,
-            "slots": dict(self.session.booking_slots),
-            "userName": self.session.user_name,
-            "userConcern": self.session.user_concern,
-            "userCity": self.session.booking_slots.get("city"),
-            "userDoctor": self.session.booking_slots.get("doctor_name"),
-            "userPhone": self.session.booking_slots.get("phone")
+            **self._slot_payload_fields()
         })
 
     async def transcribe_and_sync_bot_text(self, audio_bytes):
@@ -5053,23 +5276,13 @@ class ConversationManager:
                 "type": "bot_spoken_text",
                 "text": clean_text,
                 "tag": best_tag,
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone")
+                **self._slot_payload_fields()
             })
         except Exception as e:
             await self.send_json({
                 "type": "bot_spoken_text",
                 "text": "(Voice message played)",
-                "slots": dict(self.session.booking_slots),
-                "userName": self.session.user_name,
-                "userConcern": self.session.user_concern,
-                "userCity": self.session.booking_slots.get("city"),
-                "userDoctor": self.session.booking_slots.get("doctor_name"),
-                "userPhone": self.session.booking_slots.get("phone")
+                **self._slot_payload_fields()
             })
 
     async def inactivity_monitor_loop(self, close_ws_callback):

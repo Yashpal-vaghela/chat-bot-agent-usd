@@ -1,5 +1,7 @@
 import os
+import time
 import re
+import copy
 import json
 import base64
 import asyncio
@@ -98,8 +100,11 @@ LIVE_PHONE_QUESTION = re.compile(
 VOICE_REVIEW_GATEKEEPER_RULE = (
     "\n\n=========================================\n"
     "VOICE REVIEW SUMMARY GATEKEEPER (FINAL RULE - OVERRIDES EVERY OTHER INSTRUCTION ABOVE):\n"
-    "- At every booking step, if the patient's latest spoken phrase switches language, call set_reply_language "
-    "before the booking tool so its next question or summary uses that language. Continue the current step.\n"
+    "- Language switches never need a tool of their own: just reply in the patient's language (the backend follows "
+    "your reply). Only when you are already calling set_patient_location, prepare_review_summary or another booking "
+    "tool in a turn where the patient switched language, add set_reply_language in that SAME tool call, before the "
+    "booking tool, so its next question or summary uses that language. Never call set_reply_language alone, "
+    "including when the patient gives their name or concern. Continue the current step.\n"
     "- In this voice call you NEVER compose an appointment review summary yourself. Wherever the instructions above say "
     "'present', 'recite' or 're-recite' the review summary (Step 6, Step 7, after any update), do this instead: call the "
     "prepare_review_summary tool FIRST, before you say anything, and then speak ONLY what it returns.\n"
@@ -132,17 +137,40 @@ VOICE_REVIEW_GATEKEEPER_RULE = (
     "questions about that topic - not even one sentence. Acknowledge in a few words and bring the talk back, e.g. ask "
     "whether they have any question about their teeth/smile or the appointment. If you simply did not understand the "
     "patient (speech is often misheard), politely ask them to repeat - never invent a topic from a misheard word. The "
-    "profession answer gets one short 'thank you' - never follow-up questions about their work."
+    "profession answer is NOT off-topic: reply in 2-3 warm sentences that connect what they do every day to Ultimate "
+    "Smile Design with that profession's analogy from the CONNECTION rule (e.g. Architect -> proportion, balance & "
+    "harmony: 'As an architect you know how proportion and balance make a design work as a whole - we design your "
+    "smile the same way, around your face and personality.'). Never a bare 'thank you', never a question about their "
+    "work, never pressure to book."
 )
 
 
 VOICE_LANGUAGE_RULE = (
-    "Use the active reply language (Indian English at the first greeting). A name alone, even a full name, "
-    "a place, a number, or a brief acknowledgement such as yes, OK, haan or ji keeps that language. "
-    "Accept those answers normally. For example, after an English greeting, answer 'Nikhil' in English. "
-    "When you hear a meaningful phrase in another supported language (e.g. 'mera naam Nikhil hai'), "
-    "or hear the patient explicitly request a language, call set_reply_language before speaking or calling "
-    "a booking tool. Speak in the returned language. Judge this from the patient's audio, regardless of caption script."
+    "Reply in the language the patient just spoke, starting with THIS reply: when they switch (to Hindi, Gujarati, "
+    "English or any supported language), switch with them at once, with no tool call. Judge the language from the "
+    "grammar words of their sentence (hai, mera, mujhe / che, maru, mane / is, my, I, can you...), never from English "
+    "dental words, names or numbers. English counts too: a full English sentence in a Hindi/Gujarati call (e.g. 'Can "
+    "you tell me what is the difference?') gets an English reply, while English dental words inside a Hindi/Gujarati "
+    "sentence do not change the language. A name alone, a place, a number, or a brief acknowledgement such as yes, OK, "
+    "haan or ji keeps the current language. Judge this from the patient's audio, regardless of caption script. "
+    "Gujarati and Hindi sound alike and Gujarati speakers often mix in Hindi words: words like chhe, maru/maro, "
+    "tamaru, nathi, shu, kem, barabar or a trailing 'ne' mean Gujarati, so do not switch a Gujarati call to Hindi "
+    "for a mixed phrase. But a full Hindi sentence with no Gujarati words (main ... rehta hoon, mere ko ... karao, "
+    "... hai kya?) means the patient switched to Hindi: reply in Hindi at once. Switching is never one-way: follow "
+    "every switch, as often as the patient switches. Never call set_reply_language on its own (not for a name, concern or question); only when "
+    "you are already calling a booking tool in a turn where the language changed, add it to that same tool call.\n"
+    # Live docs: an accent is only honoured when stated together with the output language
+    "OUTPUT LANGUAGE AND ACCENT (every reply): English replies are INDIAN ENGLISH, spoken with a clear Indian accent "
+    "like a young educated woman from Gujarat or Mumbai (Indian vowels, Indian 't'/'d', Indian rhythm), never an "
+    "American or British accent. Hindi replies are spoken like a native Hindi speaker, Gujarati replies like a native "
+    "Gujarati speaker from Ahmedabad or Surat, every other language like a native speaker of that state. "
+    "Speak at a brisk, lively pace (slower only for digits, names and the review summary).\n"
+    # Gujarati replies sounded translated from English, with a stiff, flat ending ("...સમજાવી શકશો?")
+    "SPEAK NATIVELY, NEVER AS A TRANSLATION: build every sentence the way a native speaker of that language says it "
+    "on a phone call, with everyday spoken words and natural word order, never a word-for-word translation of an "
+    "English sentence and never stiff textbook forms. Gujarati examples: 'કહો ને', 'સમજાવું?', 'બરાબર ને?', 'ચાલશે?'; "
+    "Hindi: 'बताइए ना', 'समझा दूँ?', 'ठीक है ना?'. Keep the same warm tone and Indian melody from the first word to "
+    "the last word, including the question at the end: it rises gently and warmly, never turns flat or formal."
 )
 VOICE_LANGUAGE_NAMES = {
     "en": {"english", "अंग्रेजी", "अंग्रेज़ी"}, "hi": {"hindi", "हिंदी", "हिन्दी"},
@@ -150,9 +178,39 @@ VOICE_LANGUAGE_NAMES = {
     "ta": {"tamil", "தமிழ்"}, "te": {"telugu", "తెలుగు"}, "kn": {"kannada", "ಕನ್ನಡ"},
     "ml": {"malayalam", "മലയാളം"}, "pa": {"punjabi", "ਪੰਜਾਬੀ"}, "or": {"odia", "ଓଡ଼ିଆ"},
 }
+# Live context trimming thresholds are computed dynamically after tool declarations below.
+from voice_agent.retrieval.knowledge_loader import LIVE_INLINE_KNOWLEDGE  # noqa: E402
+
+# Words that mark a phrase as Gujarati even when it is captioned in Devanagari or Latin script
+GUJARATI_MARKERS = {
+    "che", "chhe", "chhu", "maru", "maro", "tamaru", "tamaro", "tamari", "nathi", "shu", "kem",
+    "छे", "छू", "मारू", "मारु", "मारो", "तमारू", "तमारु", "तमारो", "नथी", "शुं", "केम",
+}
+
+# Riya's own reply transcript tells which language she really spoke (Gemini follows the patient natively):
+# Unicode script block -> language. Devanagari is Hindi unless Marathi words show up.
+REPLY_SCRIPT_LANGUAGES = (
+    ("gu", "઀", "૿"), ("pa", "਀", "੿"), ("bn", "ঀ", "৿"), ("or", "଀", "୿"),
+    ("ta", "஀", "௿"), ("te", "ఀ", "౿"), ("kn", "ಀ", "೿"), ("ml", "ഀ", "ൿ"),
+    ("hi", "ऀ", "ॿ"),
+)
+MARATHI_MARKERS = {"आहे", "आहेत", "आहात", "तुम्ही", "तुमचे", "तुमची", "तुमचा", "माझे", "माझा", "माझी", "नाही", "आपल्या"}
+ACKNOWLEDGEMENT_WORDS = {"ok", "okay", "yes", "no", "ji", "haan", "ha", "sure", "right", "जी", "हाँ", "हां",
+                         "हूँ", "ओके", "ठीक", "है", "હા", "જી", "ઓકે", "ઠીક", "છે"}
+# Hindi-only grammar words in a Devanagari caption. Left out on purpose: words Gujarati shares or that the
+# captioner writes for Gujarati speech (नहीं, करो, आप, के, हूं ~ Gujarati हुं "I").
+HINDI_MARKERS = {"मैं", "मैंने", "मेरा", "मेरी", "मेरे", "मुझे", "है", "हैं", "क्या", "कराओ", "करवाओ", "करवा", "कराना",
+                 "करना", "करूंगा", "करूँगा", "चाहिए", "रहता", "रहती", "तुम्हारा", "तुम्हारी", "तुम्हारे", "आपका",
+                 "आपकी", "में", "का", "की", "को", "से", "और", "था", "थी", "हम", "हमें"}
+ENGLISH_FUNCTION_WORDS = {"the", "is", "i", "my", "you", "your", "what", "how", "can", "please", "would", "to", "and",
+                          "for", "me", "do", "are", "it", "this", "have", "we", "our", "with", "of", "a", "that"}
+
 VOICE_LANGUAGE_TOOL = {
     "name": "set_reply_language",
-    "description": "Change voice reply language after hearing a meaningful phrase or an explicit language request.",
+    "description": "Never call this on its own. Only together with a booking tool (set_patient_location, "
+                   "prepare_review_summary...) in the same tool call, when the patient switched language in that turn, "
+                   "so the tool's scripted question uses the new language. Every other reply just follows the "
+                   "patient's language without it.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
@@ -164,6 +222,28 @@ VOICE_LANGUAGE_TOOL = {
     },
 }
 
+
+from voice_agent.retrieval.knowledge_loader import list_knowledge_topics, lookup_knowledge
+
+LOOKUP_KNOWLEDGE_TOOL = {
+    "name": "lookup_knowledge",
+    "description": "Fetch the Knowledge Base answer (voice_response, follow_up, rules) for the patient's question. "
+                   "Call it ONCE per question, before answering, with every intent the question needs.",
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "question": {"type": "STRING",
+                         "description": "The patient's question or statement in short English, e.g. 'difference "
+                                        "between smile designer and my dentist' or 'patient is an AI engineer'."},
+            "intents": {"type": "ARRAY", "items": {"type": "STRING"},
+                        "description": "The 1-3 intent names from the topic index that match the question. "
+                                       "Omit only if none fits; the question is then matched for you."},
+            "topics": {"type": "ARRAY", "items": {"type": "STRING", "enum": list_knowledge_topics()},
+                       "description": "Optional: the topics of those intents."},
+        },
+        "required": ["question"],
+    },
+}
 
 APPOINTMENT_TOOL_DECLARATION = {
     "functionDeclarations": [
@@ -257,6 +337,221 @@ APPOINTMENT_TOOL_DECLARATION = {
     ]
 }
 
+_LIVE_TOOL_OVERRIDES = {
+    "set_reply_language": {
+        "description": "Call ONLY together with a booking tool when the patient switched language in that turn, so the tool reply uses the new language. Never call alone.",
+        "params": {
+            "language_cue": "Quote wording identifying the language (e.g. 'mera naam'), or requested language. Exclude names, places, numbers, acknowledgements; empty if none.",
+        },
+    },
+    "lookup_knowledge": {
+        "description": "Fetch Knowledge Base answer (voice_response, follow_up, rules) ONCE per patient question before answering.",
+        "params": {
+            "question": "Patient's question/statement in short English (e.g. 'patient is an AI engineer').",
+            "intents": "1-3 matching intent names from topic index; omit only if none fits.",
+            "topics": "Optional: topics of those intents.",
+        },
+    },
+    "submit_appointment_booking": {
+        "description": "Submit finalized consultation booking after details are verified with the patient and they confirm submit or cancel.",
+        "params": {
+            "first_name": "Patient's confirmed first name",
+            "last_name": "Patient's last name (or empty)",
+            "email": "Patient's email (optional, empty if none)",
+            "phone": "Patient's confirmed mobile number (India: 10 digits starting 6-9; other countries: national number)",
+            "city": "Patient's confirmed residence city (NEVER doctor's clinic city)",
+            "pincode": "Confirmed 6-digit Indian pincode or international postal code (empty if country has none)",
+            "message": "Patient's dental concern",
+            "doctor_name": "USD Authorised Dentist name requested (empty if team guides)",
+            "is_cancel": "True to cancel booking, false to submit",
+        },
+    },
+    "prepare_review_summary": {
+        "description": "GATEKEEPER: Call ONLY at the last booking step right after patient gives mobile number (even if short/long), or if details change AFTER summary shown. Never call earlier; never recite summary yourself. Pass name & concern as YOU heard them. Status 'ok': speak 'say_exactly' verbatim completely (no details). Status 'ask_again': speak ONLY 'say_now'.",
+        "params": {
+            "phone": "Exact mobile digits as heard incl. leading 0 or country code; empty if updating other fields.",
+            "doctor_name": "Chosen USD doctor name, or empty if team should guide.",
+            "name": "Patient's name as YOU heard it, in their language/script.",
+            "concern": "Short dental problem in patient's language (NEVER yes/no like 'ok' or 'હા').",
+            "name_english": "Patient's name in English letters for CRM.",
+            "concern_english": "Dental problem in short plain English for CRM.",
+        },
+        # Voice: name and concern come only from what Gemini heard (captions do not fill them any more)
+        "required": ["phone", "name", "concern", "name_english", "concern_english"],
+    },
+    "set_patient_location": {
+        "description": "Call with ask_country=true when patient agrees to book. Call again after hearing country. For international bookings, also call for postal_code, city confirmation, or city. Speak only 'say_now' when given.",
+        "params": {
+            "ask_country": "True when patient just agreed to book and country is needed before postal code.",
+            "decline_booking": "True when patient declines an unsubmitted appointment.",
+            "reopen_requested": "True when patient explicitly asks to book again after declining.",
+            "country": "Country heard in English (or named city like Dubai). Omit on postal/city turns.",
+            "country_correction": "True only when patient explicitly changes previously selected country.",
+            "postal_code": "Complete postal/ZIP code as heard, keeping all digits, letters, and leading zeroes.",
+            "postal_unavailable": "True only if patient says they do not know or have no postal code.",
+            "city": "City explicitly named when asked for city.",
+            "confirmation": "Patient's yes/no answer when asked to confirm postal lookup city.",
+        },
+    },
+    "find_dentists_in_city": {
+        "description": "Find USD Authorised dentists in ANOTHER city the patient asks for (travel), without changing residence city/pincode. Speak returned doctors with clinic city.",
+        "params": {
+            "city": "Destination city in English letters (e.g. 'Bharuch').",
+        },
+    },
+    "check_doctor": {
+        "description": "For a DOCTOR'S NAME only (use find_dentists_in_city for cities). Call BEFORE replying whenever patient names any doctor not in nearest 3 list; never say a doctor is not ours without calling this.",
+        "params": {
+            "doctor_name": "Doctor's name as heard, in English letters if possible.",
+        },
+    },
+    "find_nearest_dentists": {
+        "description": "Find 3 nearest USD dentists for patient's explicitly provided 6-digit Indian pincode. NEVER guess a pincode from city. Follow 'say_now'/'say_exactly' verbatim. New pincode returns 'need_city_confirmation' first; after patient confirms yes, call AGAIN with same pincode for the list.",
+        "params": {
+            "pincode": "Explicitly provided 6-digit Indian area pincode.",
+            "offset": "Pagination offset (0, 3, 6...).",
+        },
+    },
+}
+
+
+def _live_tool_declarations(include_knowledge=None):
+    """Build Live-only function declarations with optional BLOCKING behavior and compact descriptions,
+    without modifying APPOINTMENT_TOOL_DECLARATION used by Chat REST SSE."""
+    if include_knowledge is None:
+        include_knowledge = not LIVE_INLINE_KNOWLEDGE
+    blocking = os.getenv("GEMINI_LIVE_BLOCKING_TOOLS", "1").strip().lower() not in ("0", "false", "no")
+    compact = os.getenv("GEMINI_LIVE_COMPACT_PROMPT", "1").strip().lower() not in ("0", "false", "no")
+
+    base = [
+        VOICE_LANGUAGE_TOOL,
+        *APPOINTMENT_TOOL_DECLARATION["functionDeclarations"],
+        *([] if not include_knowledge else [LOOKUP_KNOWLEDGE_TOOL]),
+    ]
+    live_decls = copy.deepcopy(base)
+    for decl in live_decls:
+        if blocking:
+            decl["behavior"] = "BLOCKING"
+        if compact:
+            override = _LIVE_TOOL_OVERRIDES.get(decl.get("name"))
+            if override:
+                if override.get("description"):
+                    decl["description"] = override["description"]
+                props = (decl.get("parameters") or {}).get("properties") or {}
+                for p_name, p_desc in (override.get("params") or {}).items():
+                    if p_name in props and isinstance(props[p_name], dict):
+                        props[p_name]["description"] = p_desc
+                if override.get("required") and decl.get("parameters"):
+                    decl["parameters"]["required"] = list(override["required"])
+    return live_decls
+
+
+def _estimate_live_fixed_tokens():
+    """Estimate fixed Gemini Live context tokens (system prompt + Live tools + gatekeeper/memory)."""
+    try:
+        from voice_agent.ai.prompt_builder import get_system_prompt
+        prompt_chars = len(get_system_prompt(live=True) or "")
+    except Exception:
+        prompt_chars = 135000 if LIVE_INLINE_KNOWLEDGE else 75000
+    tools_chars = len(json.dumps(_live_tool_declarations()))
+    gatekeeper_chars = len(VOICE_REVIEW_GATEKEEPER_RULE) + 1200
+    return max(4000, int((prompt_chars + tools_chars + gatekeeper_chars) / 3.6))
+
+
+_LIVE_FIXED_TOKENS = _estimate_live_fixed_tokens()
+LIVE_CONTEXT_TRIGGER_TOKENS = int(os.getenv("GEMINI_LIVE_CONTEXT_TRIGGER_TOKENS", str(_LIVE_FIXED_TOKENS + 10000)))
+LIVE_CONTEXT_TARGET_TOKENS = int(os.getenv("GEMINI_LIVE_CONTEXT_TARGET_TOKENS", str(_LIVE_FIXED_TOKENS + 5000)))
+
+
+def get_usd_inr_rate():
+    try:
+        return float(os.getenv("USD_INR_RATE", "92.9"))
+    except (TypeError, ValueError):
+        return 92.9
+
+
+# Gemini 3.8 Live paid tier, USD per 1M tokens (Google model page, as of 2026-11-25)
+LIVE_PRICE_PER_M = {"in_text": 0.75, "in_audio": 3.00, "out_text": 4.50, "out_audio": 12.00}
+
+
+def get_live_cost_budget_inr_per_min():
+    try:
+        return float(os.getenv("LIVE_COST_BUDGET_INR_PER_MIN", "14"))
+    except (TypeError, ValueError):
+        return 14.0
+
+
+def calculate_live_usage_cost(totals, usd_inr_rate=None):
+    """Gemini 3.8 Live Paid Tier USD & INR cost from session usage totals.
+
+    Every billed token is counted. promptTokenCount / responseTokenCount are what Google bills, but the per-modality
+    breakdown (promptTokensDetails / responseTokensDetails) does not always add up to them (in one 8-minute call ~4%
+    of the input was in no modality). Those 'unsplit' tokens are priced at the AUDIO rate, so the figure is the
+    most the call can have cost - never less than the real bill."""
+    totals = totals or {}
+    rate = get_usd_inr_rate() if usd_inr_rate is None else float(usd_inr_rate)
+    p = LIVE_PRICE_PER_M
+    in_text = int(totals.get("in_text") or 0)
+    in_audio = int(totals.get("in_audio") or 0)
+    in_unsplit = int(totals.get("in_unsplit") or 0)
+    out_text = int(totals.get("out_text") or 0)
+    out_thoughts = int(totals.get("thoughtsTokenCount") or 0)
+    out_audio = int(totals.get("out_audio") or 0)
+    out_unsplit = int(totals.get("out_unsplit") or 0)
+    tool_prompt = int(totals.get("toolUsePromptTokenCount") or 0)
+
+    in_text_usd = ((in_text + tool_prompt) / 1_000_000.0) * p["in_text"]
+    in_audio_usd = (in_audio / 1_000_000.0) * p["in_audio"]
+    in_unsplit_usd = (in_unsplit / 1_000_000.0) * p["in_audio"]
+    out_text_thoughts_usd = ((out_text + out_thoughts) / 1_000_000.0) * p["out_text"]
+    out_audio_usd = (out_audio / 1_000_000.0) * p["out_audio"]
+    out_unsplit_usd = (out_unsplit / 1_000_000.0) * p["out_audio"]
+    total_usd = in_text_usd + in_audio_usd + in_unsplit_usd + out_text_thoughts_usd + out_audio_usd + out_unsplit_usd
+    total_inr = total_usd * rate
+    return {
+        "in_text_tokens": in_text,
+        "in_audio_tokens": in_audio,
+        "in_unsplit_tokens": in_unsplit,
+        "tool_prompt_tokens": tool_prompt,
+        "out_text_tokens": out_text,
+        "out_thoughts_tokens": out_thoughts,
+        "out_audio_tokens": out_audio,
+        "out_unsplit_tokens": out_unsplit,
+        "in_text_usd": in_text_usd,
+        "in_audio_usd": in_audio_usd,
+        "in_unsplit_usd": in_unsplit_usd,
+        "out_text_thoughts_usd": out_text_thoughts_usd,
+        "out_audio_usd": out_audio_usd,
+        "out_unsplit_usd": out_unsplit_usd,
+        "total_usd": total_usd,
+        "usd_inr_rate": rate,
+        "total_inr": total_inr,
+    }
+
+
+def format_live_usage_cost(totals, usd_inr_rate=None, minutes=None):
+    c = calculate_live_usage_cost(totals, usd_inr_rate=usd_inr_rate)
+    line = (
+        f"[USAGE] COST | total=${c['total_usd']:.6f} (INR {c['total_inr']:.4f} @ {c['usd_inr_rate']:.2f}) | "
+        f"in_text={c['in_text_tokens']} (${c['in_text_usd']:.6f}) "
+        f"in_audio={c['in_audio_tokens']} (${c['in_audio_usd']:.6f}) "
+        f"out_text+thoughts={c['out_text_tokens']}+{c['out_thoughts_tokens']} (${c['out_text_thoughts_usd']:.6f}) "
+        f"out_audio={c['out_audio_tokens']} (${c['out_audio_usd']:.6f})"
+    )
+    if c["in_unsplit_tokens"] or c["out_unsplit_tokens"]:
+        line += (f" unsplit_in/out={c['in_unsplit_tokens']}/{c['out_unsplit_tokens']} "
+                 f"(${c['in_unsplit_usd'] + c['out_unsplit_usd']:.6f} at audio rate)")
+    if c["tool_prompt_tokens"]:
+        line += f" tool_prompt={c['tool_prompt_tokens']}"
+    if minutes and minutes >= 0.5:
+        per_min = c["total_inr"] / minutes
+        budget = get_live_cost_budget_inr_per_min()
+        line += f" | {minutes:.1f} min, INR {per_min:.2f}/min (budget {budget:.0f})"
+        if per_min > budget:
+            line += " OVER BUDGET"
+    return line
+
+
 def log_live_voice_conversation(user_text, bot_text, slots):
     import sys
     fn = slots.get('first_name') or '-'
@@ -346,6 +641,8 @@ class GeminiClient:
                     print(f"[INFO] Connected to Native Gemini Live API (v1beta) - Model: {live_model}")
                     
                     self.session.setup_complete_event.clear()
+                    self.session.cancelled_tool_call_ids = set()
+                    self.session.live_tool_rounds = 0
                     
                     # Session Resumption: Seamlessly preserve conversation context across reconnects
                     resumption_config = {}
@@ -362,16 +659,20 @@ class GeminiClient:
                     active_mem = []
                     if self.session.user_name:
                         active_mem.append(f"- CURRENT CONFIRMED PATIENT NAME: {self.session.user_name}")
+                    if getattr(self.session, "user_profession", ""):
+                        active_mem.append(f"- CURRENT CONFIRMED PATIENT PROFESSION: {self.session.user_profession}")
+                    if self.session.booking_slots.get("country"):
+                        active_mem.append(f"- CURRENT CONFIRMED PATIENT COUNTRY: {self.session.booking_slots.get('country')} ({self.session.booking_slots.get('country_code') or ''})")
                     if self.session.booking_slots.get("city"):
                         active_mem.append(f"- CURRENT CONFIRMED PATIENT CITY: {self.session.booking_slots.get('city')}")
-                    if self.session.booking_slots.get("phone"):
-                        active_mem.append(f"- CURRENT CONFIRMED 10-DIGIT PHONE: {self.session.booking_slots.get('phone')}")
+                    if self.session.booking_slots.get("pincode"):
+                        active_mem.append(f"- CURRENT CONFIRMED AREA PINCODE: {self.session.booking_slots.get('pincode')}")
                     if self.session.booking_slots.get("doctor_name"):
                         active_mem.append(f"- CURRENT CONFIRMED DOCTOR: {self.session.booking_slots.get('doctor_name')}")
                     if self.session.user_concern:
                         active_mem.append(f"- CURRENT CONFIRMED DENTAL CONCERN: {self.session.user_concern}")
-                    if self.session.booking_slots.get("pincode"):
-                        active_mem.append(f"- CURRENT CONFIRMED AREA PINCODE: {self.session.booking_slots.get('pincode')}")
+                    if self.session.booking_slots.get("phone"):
+                        active_mem.append(f"- CURRENT CONFIRMED PHONE: {self.session.booking_slots.get('phone')}")
                     if getattr(self.session, 'recommended_dentists', None):
                         from voice_agent.services.dentist_service import format_dentist_recommendation_prompt
                         active_mem.append(format_dentist_recommendation_prompt(
@@ -384,14 +685,29 @@ class GeminiClient:
                         active_mem.append("- APPOINTMENT ALREADY SUBMITTED: Do NOT re-ask for booking details.")
 
                     # Language guidance
-                    active_mem.append(f"Active reply language: {self.session.current_language or 'en-IN'}. {VOICE_LANGUAGE_RULE}")
+                    active_mem.append(f"Reply language so far: {self.session.current_language or 'en-IN'}. {VOICE_LANGUAGE_RULE}")
+                    if self._remembered_country_rule():
+                        active_mem.append("- " + self._remembered_country_rule())
+                    recap = getattr(self.session, "resume_recap", "")
+                    start_recap = "" if recap else self._conversation_start_recap()
+                    if recap:
+                        active_mem.append(
+                            "- RECONNECTED CALL: the patient closed and reopened the call. Recap of the chat before that "
+                            "(take the patient's name and dental concern from it and NEVER ask for them again; continue "
+                            "from where it stopped; answer the patient's questions normally):\n" + recap)
+                    elif start_recap:
+                        # Fresh Live session mid-call (connection reset without a resumption handle)
+                        active_mem.append("- START OF THIS CALL (use the name and concern from it; never ask again):\n"
+                                          + start_recap)
 
                     # Sequential step-by-step appointment flow enforcement (STRICT ONE QUESTION AT A TIME)
                     if self.session.consultation_declined and not self.session.booking_slots.get("is_submitted"):
                         active_mem.append("- The patient declined booking. Continue with dental questions until they explicitly ask to book again.")
-                    elif not self.session.user_name:
+                    elif (not self.session.user_name or not self.session.user_concern) and (recap or start_recap) and not self.session.booking_slots.get("country_code"):
+                        active_mem.append("- CURRENT SEQUENTIAL STEP: continue from the recap above (name and concern are in it). If the patient had not yet been offered a consultation, offer it; otherwise continue the booking.")
+                    elif not self.session.user_name and not (recap or start_recap):
                         active_mem.append("- CURRENT SEQUENTIAL STEP (MANDATORY): Step 1 (Greeting & Patient Name). Ask warmly for their name. DO NOT ask for City, Concern, Doctor, Pincode, or Phone yet!")
-                    elif not self.session.user_concern:
+                    elif not self.session.user_concern and not (recap or start_recap):
                         active_mem.append(f"- CURRENT SEQUENTIAL STEP (MANDATORY): Step 1 done -> Step 2 (Dental Concern). Greet {self.session.user_name} by name and ask ONLY what specific dental concern or smile goal they have (do NOT ask them to confirm their name). YOU ARE STRICTLY FORBIDDEN from asking for City, Doctor, Pincode, or Phone!")
                     elif not getattr(self.session, "consultation_agreed", False) and not self.session.booking_slots.get("pincode"):
                         active_mem.append(f"- CURRENT SEQUENTIAL STEP (MANDATORY): Step 2 confirmed -> Step 2.5 (Consultation Permission Gate). Acknowledge dental concern ({self.session.user_concern}), and ask ONLY: 'Would you like me to help book a consultation appointment with our USD Authorised Smile Designer for this?'. YOU MUST WAIT FOR PATIENT TO SAY YES before asking for Pincode! DO NOT ask about profession, city, or pincode in this turn!")
@@ -444,14 +760,17 @@ class GeminiClient:
                         active_mem.append(f"- INTERNATIONAL PHONE RULE: The patient lives in {cu.country_name(_cc)}. Their mobile number has {cu.phone_digits_hint(_cc)} digits without the {cu.dial_code(_cc)} country code. Use prepare_review_summary to check what they say.")
                     else:
                         active_mem.append("- STRICT 10-DIGIT PHONE INTEGRITY: Indian mobile phone numbers have EXACTLY 10 digits AND start with 6, 7, 8 or 9 (e.g. a number starting with 1 or 0 is invalid - ask again). NEVER invent, add, or complete digits to an incomplete phone number (e.g. if the user says 9 digits like '984255299', NEVER add a 10th digit and DO NOT show review summary). If the phone number does not have exactly 10 digits, YOU MUST NOT recite the review summary under ANY circumstances! Tell the user that their number has fewer or more digits and ask for the complete 10-digit number.")
-                    if getattr(self.session, "profession_asked", False) or getattr(self.session, "consultation_agreed", False) or self.session.booking_slots.get("pincode") or self.session.booking_slots.get("city"):
-                        active_mem.append("- PROFESSION INQUIRY FORBIDDEN DURING BOOKING: Do NOT ask 'what is your profession?' while the booking is in progress." + ("" if getattr(self.session, "profession_done", False) else " EXCEPTION (mandatory, once): it has never been asked yet, so right after the appointment is submitted or cancelled, or when the patient declines the consultation/appointment, your reply MUST end with ONLY the profession question."))
+                    if getattr(self.session, "profession_asked", False) or getattr(self.session, "profession_done", False) or getattr(self.session, "user_profession", "") or getattr(self.session, "consultation_agreed", False) or self.session.booking_slots.get("pincode") or self.session.booking_slots.get("city"):
+                        prof_known = bool(getattr(self.session, "profession_done", False) or getattr(self.session, "user_profession", ""))
+                        active_mem.append("- PROFESSION INQUIRY FORBIDDEN DURING BOOKING: Do NOT ask 'what is your profession?' while the booking is in progress." + ("" if prof_known else " EXCEPTION (mandatory, once): it has never been asked yet, so right after the appointment is submitted or cancelled, or when the patient declines the consultation/appointment, your reply MUST end with ONLY the profession question."))
                     active_mem.append("- ONE QUESTION PER REPLY (ABSOLUTE): Every reply may contain only ONE question. If you need several things, ask the single most important one now and the next one in a later reply. NEVER combine two asks, for example: name confirmation + dental concern, dental concern + consultation offer, pincode/city confirmation + profession or consultation offer, dentist names + phone number. The profession question is always its own reply.")
                     if active_mem:
                         live_system_prompt += f"\n\n=========================================\nACTIVE PATIENT MEMORY (HIGH PRIORITY OVERRIDE):\n" + "\n".join(active_mem) + "\n========================================="
                     live_system_prompt += VOICE_REVIEW_GATEKEEPER_RULE
 
-                    live_voice = os.getenv("GEMINI_VOICE_NAME") or GEMINI_VOICE_NAME or "Aoede"
+                    live_voice = os.getenv("GEMINI_VOICE_NAME") or GEMINI_VOICE_NAME or "Achernar"
+                    vad_prefix_ms = int(os.getenv("GEMINI_VAD_PREFIX_PADDING_MS", "500"))
+                    vad_silence_ms = int(os.getenv("GEMINI_VAD_SILENCE_MS", "900"))
                     # All 11 supported Indian languages (keeps transcription away from Korean/Portuguese/etc.);
                     # the patient's language, once known (e.g. on a reconnect), goes first
                     input_lang_codes = [c.strip() for c in os.getenv(
@@ -461,6 +780,8 @@ class GeminiClient:
                     if known_lang in input_lang_codes and getattr(self.session, "is_language_established", False):
                         input_lang_codes.remove(known_lang)
                         input_lang_codes.insert(0, known_lang)
+                    trigger_tokens = int(os.getenv("GEMINI_LIVE_CONTEXT_TRIGGER_TOKENS", str(LIVE_CONTEXT_TRIGGER_TOKENS)))
+                    target_tokens = int(os.getenv("GEMINI_LIVE_CONTEXT_TARGET_TOKENS", str(LIVE_CONTEXT_TARGET_TOKENS)))
                     setup_message = {
                         "setup": {
                             "model": live_model,
@@ -481,14 +802,17 @@ class GeminiClient:
                             "realtimeInputConfig": {
                                 "automaticActivityDetection": {
                                     "disabled": False,
-                                    "prefixPaddingMs": 300,
-                                    "silenceDurationMs": 900
+                                    "prefixPaddingMs": vad_prefix_ms,
+                                    "silenceDurationMs": vad_silence_ms
                                 }
                             },
-                            "tools": [{"functionDeclarations": [VOICE_LANGUAGE_TOOL, *APPOINTMENT_TOOL_DECLARATION["functionDeclarations"]]}],
+                            # Live-only declarations add behavior=BLOCKING and compact descriptions.
+                            "tools": [{"functionDeclarations": _live_tool_declarations()}],
                             "sessionResumption": resumption_config,
+                            # Gemini Live re-bills the whole context every turn; trim older raw turns once past triggerTokens.
                             "contextWindowCompression": {
-                                "slidingWindow": {}
+                                "triggerTokens": trigger_tokens,
+                                "slidingWindow": {"targetTokens": target_tokens}
                             },
                             "outputAudioTranscription": {},
                             # Language hints: with auto-detection the patient's Hindi/Gujarati was transcribed as
@@ -543,7 +867,7 @@ class GeminiClient:
             ios_debug_log(self.session, "srv_gemini_reconnect")
             await asyncio.sleep(0.3)
 
-    async def sync_slots_to_gemini(self):
+    async def sync_slots_to_gemini(self, force=False):
         """The ACTIVE PATIENT MEMORY in the setup prompt is built once per connection, so mid-call Gemini never saw
         server-confirmed details (it recited Surat while the pincode said Rajkot). Push the current booking slots as
         silent context (turnComplete=False never triggers or interrupts a reply). Only sent when something changed."""
@@ -556,54 +880,82 @@ class GeminiClient:
             v = str(v or "").strip()
             return v if v and v.lower() not in ["none", "null", "-", "--"] else missing
 
-        # Name / concern parsed from the speech transcript are often wrong ("करू ने" stored as the concern), so they
-        # are never pushed to Riya as verified: she uses what she understood, unless a summary already fixed them
         confirmed = getattr(self.session, "last_review_summary_slots", None) or getattr(self.session, "last_consumed_summary_slots", None) or {}
-        heard_self = "use the name/problem exactly as the patient told you in this conversation (you heard them directly); do NOT ask again if already told"
         from voice_agent.services.dentist_service import get_doctor_city
         docs = getattr(self.session, "recommended_dentists", None) or []
         docs_txt = ", ".join(
             f"{d.get('name')} ({get_doctor_city(d) or d.get('city') or '?'})" for d in docs if d.get("name")
         )
+        name_val = _val(confirmed.get("user_name") or self.session.user_name, "not given yet (use what you heard the patient say)")
+        prof_val = _val(getattr(self.session, "user_profession", ""), "not shared yet")
+        country_code = bs.get("country_code") or getattr(self.session, "remembered_country_code", "") or ""
+        country_val = bs.get("country") or (cu.country_name(country_code) if country_code else "") or "not asked yet (ask country before any pincode)"
+        pending_city_str = ""
+        if getattr(self.session, "pending_city", None):
+            p_disp = str(getattr(self.session, "pending_display_city", "") or getattr(self.session, "pending_city", ""))
+            pending_city_str = f"{p_disp} (area question asked - do NOT re-ask; on yes call find_nearest_dentists with pincode)"
+        city_val = _val(bs.get("city"), pending_city_str or "not given yet")
+        pin_val = _val(bs.get("pincode") or getattr(self.session, "pending_pincode", ""))
+        doc_val = _val(bs.get("doctor_name"), "none confirmed by a tool yet (keep the doctor the patient chose in the recent turns, if any)")
+        concern_val = _val(confirmed.get("user_concern") or self.session.user_concern or bs.get("message"), "not given yet (use what you heard the patient say)")
+        phone_val = _val(bs.get("phone")) if booking_phone_ok(bs.get("phone"), bs) else "not given yet"
+
         summary = (
-            "[BACKEND NOTE - not spoken by the patient. Do not reply to this note or read it aloud. "
-            "Use these verified booking details; never invent or change them unless the patient says so. "
-            "Remember: ask only ONE question per reply. Stay on teeth / smile / appointment topics only - never discuss or "
-            "ask about unrelated topics (weather, clouds, vehicles, work...); steer back to the patient's smile. NEVER name a doctor that the find_nearest_dentists or check_doctor tool "
-            "did not return; if the patient names another doctor, call check_doctor before answering (never say a doctor is "
-            "not ours without it); if the patient wants a doctor in another city (e.g. travelling to Bharuch), call "
-            "find_dentists_in_city - never answer with the nearest list of their own pincode instead; when you name a doctor, also say the doctor's clinic city. NEVER speak the appointment review "
-            "summary yourself: call prepare_review_summary first and speak its 'say_exactly' text completely.] "
-            f"Active reply language: {self._voice_lang()}. Names and brief confirmations keep this language. | "
-            f"Name: {_val(confirmed.get('user_name'), heard_self)} | Concern: {_val(confirmed.get('user_concern'), heard_self)} | "
-            f"City: {_val(bs.get('city'), (str(getattr(self.session, 'pending_display_city', '') or getattr(self.session, 'pending_city', '')) + ' (from the pincode; area question already asked - do NOT ask it again; when the patient says yes, call find_nearest_dentists again with the pincode and tell the doctors it returns)') if getattr(self.session, 'pending_city', None) else 'not given yet')} | "
-            f"Pincode: {_val(bs.get('pincode') or getattr(self.session, 'pending_pincode', ''))} | "
-            f"Country: {bs.get('country') or 'not asked yet - ask which country they live in before any pincode'} | "
-            f"Phone: {_val(bs.get('phone')) if booking_phone_ok(bs.get('phone'), bs) else 'not given yet'} | "
-            f"Nearest doctors already told to the patient: {docs_txt or 'none yet'} | "
-            f"Doctor: {bs.get('doctor_name') or 'optional - use the doctor the patient chose in the conversation, if any'} | "
-            f"Appointment submitted: {'yes' if bs.get('is_submitted') else 'no'}"
+            "[STATE UPDATE - do not read aloud] "
+            # Only what the call used so far: a bare "Language: gu-IN" read like an order and held Riya in the old
+            # language for a turn after the patient switched
+            f"Language so far: {self._voice_lang()} (always reply in the language of the patient's LATEST sentence; "
+            f"if they just switched, switch now) | "
+            f"Name: {name_val} | "
+            f"Profession: {prof_val} | "
+            f"Country: {country_val} | "
+            f"City: {city_val} | "
+            f"Pincode: {pin_val} | "
+            f"Doctor: {doc_val} | "
+            f"Concern: {concern_val} | "
+            f"Phone: {phone_val} | "
+            f"Submitted: {'yes' if bs.get('is_submitted') else 'no'}"
         )
-        if getattr(self.session, "profession_done", False):
-            summary += " | Profession question: ALREADY asked - NEVER ask it again (not even after a re-submission)."
+        if docs_txt:
+            summary += f" | Nearest doctors: {docs_txt}"
+        if getattr(self.session, "profession_done", False) or getattr(self.session, "user_profession", ""):
+            summary += " | Profession asked: yes (do not re-ask)."
         else:
             from voice_agent.ai.conversation_manager import profession_question_text
             summary += (
-                " | Profession question: NOT asked yet. RULE: if the patient declines the consultation/appointment "
-                "(says no / not now / not interested), or right after the appointment is submitted or cancelled, your reply "
-                f"MUST end with ONLY this question in the patient's language: '{profession_question_text(self._voice_lang())}'. "
-                "Do not ask it in the middle of the booking."
+                " | Profession asked: no (ask ONLY after submit/cancel or decline: "
+                f"'{profession_question_text(self._voice_lang())}')."
             )
         if self.session.pending_intl_city and not bs.get("city"):
-            summary += f" | Pending city confirmation: {self.session.pending_intl_city} for postal code {bs['pincode']}. {LIVE_CITY_CONFIRMATION}"
+            summary += f" | Pending city confirmation: {self.session.pending_intl_city} for postal {bs['pincode']}. {LIVE_CITY_CONFIRMATION}"
         elif self.session.intl_city_options and not bs.get("city"):
-            summary += f" | Postal code {bs['pincode']} covers several places. Pass the city the patient names to set_patient_location."
+            summary += f" | Postal {bs['pincode']} covers multiple places; pass patient's city to set_patient_location."
         if self.session.asking_for_field == "phone":
-            summary += " | Current step: the patient was asked for their mobile number. Continue from that answer."
+            summary += " | Current step: waiting for mobile number."
         if self.session.consultation_declined and not bs.get("is_submitted"):
-            summary += " | The patient declined booking. Continue with dental questions until they explicitly ask to book again."
-        if summary == getattr(self.session, "last_synced_slot_summary", None):
-            return
+            summary += " | Booking declined: answer dental questions until patient explicitly asks to book again."
+        if self._remembered_country_rule():
+            summary += " | " + self._remembered_country_rule()
+        start = self._conversation_start_recap()
+        if start:
+            label = ("Recap before the reconnect" if getattr(self.session, "resume_recap", "") else
+                     "Call start in your own words (you heard the patient's audio; take the name and concern from "
+                     "here when the fields above say 'not given yet', never from speech-to-text captions)")
+            summary += f" | {label}:\n" + start
+        # Every copy of the note stays in the context and is re-billed on every model call, so after a turn it is
+        # sent only when a booking fact changed that no tool told Riya about this turn (a tool's own response
+        # already carries what it changed). force: on (re)connect and before the context trim, always the full note.
+        facts = (name_val, concern_val, prof_val, country_val, city_val, pin_val, doc_val, phone_val,
+                 bool(bs.get("is_submitted")), bool(self.session.consultation_declined),
+                 str(self.session.pending_intl_city or ""), str(getattr(self.session, "pending_city", "") or ""))
+        tool_turn = getattr(self.session, "note_turn_had_tool", False)
+        self.session.note_turn_had_tool = False
+        if not force:
+            changed = facts != getattr(self.session, "last_synced_note_facts", None)
+            if tool_turn or not changed or summary == getattr(self.session, "last_synced_slot_summary", None):
+                if tool_turn:
+                    self.session.last_synced_note_facts = facts
+                return
         try:
             await ws.send(json.dumps({
                 "clientContent": {
@@ -612,6 +964,8 @@ class GeminiClient:
                 }
             }))
             self.session.last_synced_slot_summary = summary
+            self.session.last_synced_note_facts = facts
+            print(f"[USAGE] memory note sent{' (full, forced)' if force else ''}: {len(summary)} chars")
         except Exception as e:
             print(f"[WARN] Failed to sync slots to Gemini Live: {e}")
 
@@ -641,26 +995,146 @@ class GeminiClient:
     # city confirmation, dropped the doctors' cities, or named doctors that were never fetched.
     # These helpers give Gemini the same server-built sentence chat mode sends.
     # ---------------------------------------------------------------------------------------------
+    def _conversation_start_recap(self):
+        """Start of the call (name, concern) for the memory note; the reopen recap when the call was reopened.
+
+        Only Riya's own replies are used: Gemini heard the patient's audio and repeated the name and the problem in
+        its own words ("Nice to meet you, Nikhil!", "...अक्ल दाढ़ की समस्या..."), while the patient's speech-to-text
+        caption is often wrong ("haben wir eineKills hier? Mein Name"). The memory note is re-sent before the context
+        window drops the oldest turns, so after that trim this is how Riya still knows them.
+        Only added once 4 turns exist, so the note doesn't change (and get re-sent) on every early turn."""
+        recap = getattr(self.session, "resume_recap", "")
+        if recap:
+            return recap
+        turns = [(r, " ".join(str(t).split())) for r, t in (getattr(self.session, "transcript_history", None) or [])]
+        if len(turns) < 4:
+            return ""
+        head = turns[:8]
+        riya = [t for r, t in head if r == "model" and t]
+        if head[0][0] == "model":
+            riya = riya[1:]  # the greeting, said before the patient spoke
+        return "\n".join(f"Riya: {t[:220]}" for t in riya[:3])
+
+    def _remembered_country_rule(self):
+        """Riya-only reminder of the patient's country (never sent to the CRM). Without it, a postal code said after
+        a decline ('6011' from a New Zealand patient) was treated as an Indian pincode and doctors were invented."""
+        code = self.session.booking_slots.get("country_code") or getattr(self.session, "remembered_country_code", "")
+        if not cu.is_international(code):
+            return ""
+        name = cu.country_name(code)
+        return (f"PATIENT COUNTRY (remember for the whole call, also after a decline): {name}. Any postal code or "
+                f"pincode the patient says is a {name} postal code, never an Indian pincode: pass it to "
+                f"set_patient_location. Never call find_nearest_dentists and never name doctors for it.")
+
     def _voice_lang(self):
         return getattr(self.session, "current_language", None) or "en-IN"
+
+    @staticmethod
+    def _plain_words(text):
+        # str.split, not \w: Devanagari/Gujarati vowel signs are not word characters and would split the words
+        return {w.strip(".,!?।:;\"'()[]—-") for w in str(text or "").casefold().split()} - {""}
+
+    def _patient_said_a_sentence(self, patient_text):
+        name_words = set((self.session.user_name or "").casefold().split())
+        content = {w for w in self._plain_words(patient_text) if any(c.isalpha() for c in w)}
+        return len(content - ACKNOWLEDGEMENT_WORDS - name_words) >= 2
+
+    def _track_reply_language(self, text, patient_text):
+        """Follow the language Riya actually spoke (from her reply transcript), so the booking scripts the backend
+        sends next use it too. Replaces a set_reply_language call on every switch (an extra, slow model round).
+        Only after a real sentence from the patient: a name, number or 'haan' alone never changes the language."""
+        if not self._patient_said_a_sentence(patient_text):
+            return
+        letters = [c for c in str(text or "") if c.isalpha()]
+        if len(letters) < 8:
+            return
+        counts = {}
+        for c in letters:
+            lang = "en" if c.isascii() else next((code for code, lo, hi in REPLY_SCRIPT_LANGUAGES if lo <= c <= hi), None)
+            if lang:
+                counts[lang] = counts.get(lang, 0) + 1
+        if not counts:
+            return
+        lang, count = max(counts.items(), key=lambda item: item[1])
+        if count < 0.6 * len(letters):
+            return
+        words = self._plain_words(text)
+        if lang == "hi" and (self._voice_lang() == "mr-IN" or words & MARATHI_MARKERS):
+            lang = "mr"
+        if lang == "en" and len(words & ENGLISH_FUNCTION_WORDS) < 2:
+            return
+        new = f"{lang}-IN"
+        current = self._voice_lang()
+        if new != current:
+            print(f"[LANG] {current} -> {new} (from Riya's reply)")
+            self.session.current_language = new
+            self.session.is_language_established = True
+
+    def _track_patient_language(self, patient_text):
+        """Follow the language of the patient's own sentence. Tracking only Riya's reply locked a call in its first
+        switch: once she answered in Gujarati, the memory note kept saying Gujarati and the booking scripts came in
+        Gujarati, so plain Hindi ("मैं अभी भारत में रहता हूं") never switched it back.
+        Guards: a real sentence only (no name / number / 'haan'); Hindi needs 2+ Hindi-only grammar words and no
+        Gujarati word or letter (the captioner writes Gujarati speech in Devanagari); English needs 3+ English
+        function words; Marathi and other mixed captions are left to Riya's reply tracking."""
+        if not self._patient_said_a_sentence(patient_text):
+            return
+        text = str(patient_text or "")
+        letters = [c for c in text if c.isalpha()]
+        if len(letters) < 6:
+            return
+        words = self._plain_words(text)
+        gujarati = sum("઀" <= c <= "૿" for c in letters)
+        devanagari = sum("ऀ" <= c <= "ॿ" for c in letters)
+        latin = sum(c.isascii() for c in letters)
+        new = None
+        if gujarati >= 0.6 * len(letters) or (devanagari >= 0.6 * len(letters) and words & GUJARATI_MARKERS):
+            new = "gu"
+        elif devanagari >= 0.6 * len(letters) and not gujarati and not words & MARATHI_MARKERS:
+            if len(words & HINDI_MARKERS) >= 2:
+                new = "hi"
+        elif latin >= 0.8 * len(letters) and len(words & ENGLISH_FUNCTION_WORDS) >= 3:
+            new = "en"
+        current = self._voice_lang()
+        if new and f"{new}-IN" != current:
+            print(f"[LANG] {current} -> {new}-IN (patient's sentence): {text!r}")
+            self.session.current_language = f"{new}-IN"
+            self.session.is_language_established = True
 
     def set_reply_language(self, args):
         code = args.get("language")
         phrase = str(args.get("spoken_phrase") or "").casefold().strip(" .,!?:;।")
         cue = str(args.get("language_cue") or "").casefold().strip(" .,!?:;।")
-        if not isinstance(code, str) or code not in VOICE_LANGUAGE_NAMES or not cue or cue not in phrase:
+        if not isinstance(code, str) or code not in VOICE_LANGUAGE_NAMES or not cue:
+            print(f"[LANG] switch to {code} rejected (no language cue): {phrase!r}")
             return {"reply_language": self._voice_lang()}
         words = {word.strip(".,!?।") for word in phrase.split()}
-        acknowledgements = {"ok", "okay", "yes", "no", "ji", "haan", "ha", "sure", "right", "जी", "हाँ", "हां",
-                            "हूँ", "ओके", "ठीक", "है", "હા", "જી", "ઓકે", "ઠીક", "છે"}
+        acknowledgements = ACKNOWLEDGEMENT_WORDS
+        name_words = set((self.session.user_name or "").casefold().split())
+        content_words = {w for w in words if any(c.isalpha() for c in w)} - acknowledgements - name_words
+        # The cue is often quoted in another script than the phrase ('mera naam' for 'मेरा नाम'); that rejected
+        # real switches and the call stayed in the old language. Then the phrase itself must carry 2+ real words.
+        cue_found = cue in phrase
         meaningful = (
             len(words) > 1 and any(c.isalpha() for c in cue)
+            and (cue_found or len(content_words) >= 2)
             and not words <= acknowledgements
             and phrase != (self.session.user_name or "").casefold()
         )
-        if meaningful or cue in VOICE_LANGUAGE_NAMES[code]:
+        explicit = cue in VOICE_LANGUAGE_NAMES[code] and cue_found
+        current = self._voice_lang()
+        # Gujarati speakers mix in Hindi words ("ek kaam karo na ... maro pincode"); Gemini then hears Hindi and the
+        # call stayed in Hindi for good. Keep Gujarati while the phrase still has Gujarati markers.
+        if (code == "hi" and current == "gu-IN" and not explicit
+                and (words & GUJARATI_MARKERS or any("઀" <= c <= "૿" for c in phrase))):
+            print(f"[LANG] kept gu-IN (Gujarati markers in a 'hi' switch): {phrase!r}")
+            return {"reply_language": current, "note": "Phrase has Gujarati words; keep replying in Gujarati."}
+        if meaningful or explicit:
             self.session.current_language = f"{code}-IN"
             self.session.is_language_established = True
+            print(f"[LANG] {current} -> {code}-IN (cue {cue!r}): {phrase!r}")
+        else:
+            print(f"[LANG] switch to {code} ignored (not a meaningful phrase): {phrase!r}")
         return {"reply_language": self._voice_lang()}
 
     @staticmethod
@@ -852,11 +1326,25 @@ class GeminiClient:
         slots = session.booking_slots
         code = slots.get("country_code")
         turn = session.current_voice_turn_id
+        location_keys = ("postal_code", "city", "postal_unavailable", "confirmation")
+        if (not code and str(args.get("country") or "").strip()
+                and any(args.get(k) for k in ("postal_code", "city"))):
+            # Country and postal code in one call (the patient said "Spain" and Riya only passed it together with the
+            # postal code): save the country, then the postal code - the postal code used to be dropped and asked again
+            first = self._apply_patient_location({k: v for k, v in args.items() if k not in location_keys})
+            if not cu.is_international(slots.get("country_code")):
+                return first
+            session.intl_location_handled_turn = None
+            session._intl_last_turn = None
+            return self._apply_patient_location({k: v for k, v in args.items() if k != "country"})
         if not slots.get("is_submitted"):
             if args.get("decline_booking") is True:
                 session.decline_consultation()
+            # A postal code / city given after a decline ("add my pincode 6011") continues the booking in the known country
+            gave_location = bool(str(args.get("postal_code") or args.get("city") or "").strip())
+            reopen = args.get("reopen_requested") is True or (gave_location and cu.is_international(code))
             if session.consultation_declined:
-                if args.get("reopen_requested") is not True or args.get("decline_booking") is True:
+                if not reopen or args.get("decline_booking") is True:
                     return {"status": "booking_declined", "message": "Acknowledge and continue with dental questions until the patient explicitly asks to book again."}
                 session.consultation_declined = False
                 session.consultation_agreed = True
@@ -875,7 +1363,10 @@ class GeminiClient:
                 if not code or field == "country":
                     text = country
                 elif country and args.get("country_correction") is True:
-                    text = f"change country to {country}"
+                    # Riya passes the bare country ("USA"). Short aliases (USA, US, UK, UAE) only count when said on
+                    # their own, so "change country to USA" stayed India; the sentence uses the full name instead.
+                    resolved = cu.resolve_country(country, fuzzy=True)
+                    text = f"change country to {cu.country_name(resolved) if resolved else country}"
                 elif field == "intl_city_confirm":
                     text = str(args.get("confirmation") or args.get("postal_code") or args.get("city") or "")
                 elif field == "intl_city":
@@ -899,6 +1390,16 @@ class GeminiClient:
         if code == "IN":
             return {"status": "india", "message": "The patient lives in India. Continue with Step 3: ask ONLY for their 6-digit area pincode, then call find_nearest_dentists as usual."}
         if not code:
+            if any(args.get(k) for k in ("postal_code", "city")):
+                # A postal code before the country was saved: the patient had usually named the country already
+                # ("Spain") and Riya skipped the call, so asking "which country?" again annoyed the patient
+                return {
+                    "status": "country_needed",
+                    "say_now": cu.intl_text("country_unclear", self._voice_lang()),
+                    "message": "The country is not saved yet. If you already heard the patient name their country in "
+                               "this call, call set_patient_location again NOW with that country AND this postal_code "
+                               "(do not ask again). Only if they never named a country, speak 'say_now'.",
+                }
             return {"status": "ask_again", "say_now": cu.intl_text("country_unclear", self._voice_lang())}
 
         key = session.intl_reply_key
@@ -966,11 +1467,13 @@ class GeminiClient:
         # as the concern and recited in the summary)
         def _arg(key):
             v = str(args.get(key) or "").strip()
-            return "" if v.lower() in ("none", "null", "-", "--", "not provided", "unknown") else v
-        name = (_arg("name") or self.session.user_name or "").strip()
-        concern = (_arg("concern") or self.session.user_concern or bs.get("message") or "").strip()
+            return "" if v.lower() in ("none", "null", "-", "--", "not provided", "unknown", "patient", "user") else v
         name_en = _arg("name_english")
         concern_en = _arg("concern_english")
+        # In a voice call the session name / concern are no longer filled from captions, so Riya's English version
+        # is the next best source before asking the patient again
+        name = (_arg("name") or self.session.user_name or name_en or "").strip()
+        concern = (_arg("concern") or self.session.user_concern or bs.get("message") or concern_en or "").strip()
 
         # Too early: the gatekeeper is only for the moment the patient has given their mobile number (the last
         # step). Called right after the concern it answered "pincode missing", so Riya skipped the consultation offer
@@ -1065,7 +1568,7 @@ class GeminiClient:
 
         doctor = str(args.get("doctor_name") or bs.get("doctor_name") or "").strip()
         if doctor:
-            doctor = is_matched_doctor(doctor, city=None) or ""
+            doctor = await asyncio.to_thread(self._match_doctor, doctor, None) or ""
         is_update = bool(bs.get("is_submitted") or bs.get("submission_id"))
         text = build_review_summary_text(lang, name, phone, city, pin, concern, doctor, is_update=is_update,
                                          country=bs.get("country") if intl_code else None)
@@ -1079,6 +1582,9 @@ class GeminiClient:
         crm_message = concern_en or concern
         self.session.user_name = name
         self.session.user_concern = concern
+        if crm_parts:
+            bs["first_name"] = crm_parts[0]
+            bs["last_name"] = " ".join(crm_parts[1:]) if len(crm_parts) > 1 else "-"
         bs["phone"] = phone
         bs["doctor_name"] = doctor
         bs["message"] = crm_message
@@ -1100,7 +1606,29 @@ class GeminiClient:
         # sometimes cut to just "Sure!", so the patient never saw the details (and had to ask for them).
         self.session.pending_summary_card = text
         try:
-            await self.send_json({"type": "review_summary_card", "text": text, "turnId": self.session.current_voice_turn_id})
+            card_slots = self.session.get_frontend_slots()
+            card_slots.update({
+                "name": name,
+                "user_name": name,
+                "concern": concern,
+                "message": crm_message,
+                "city": city,
+                "pincode": pin,
+                "country": bs.get("country") or "",
+                "country_code": bs.get("country_code") or "",
+                "doctor_name": doctor,
+                "phone": phone,
+                "profession": getattr(self.session, "user_profession", "") or "",
+            })
+            await self.send_json({
+                "type": "review_summary_card",
+                "text": text,
+                "turnId": self.session.current_voice_turn_id,
+                "userName": name,
+                "userConcern": concern,
+                "userProfession": getattr(self.session, "user_profession", "") or "",
+                "slots": card_slots,
+            })
         except Exception as e:
             print(f"[WARN] Could not send review summary card: {e}")
         return {
@@ -1187,26 +1715,32 @@ class GeminiClient:
                        "the patient's own city or pincode. One question only.",
         }
 
+    def _match_doctor(self, name, city=None):
+        """Doctor name as listed by the dentist API; the doctors Riya just named for this patient come first."""
+        from voice_agent.services.appointment_service import is_matched_doctor
+        return is_matched_doctor(name, city=city, preferred=getattr(self.session, "recommended_dentists", None) or [])
+
     def check_doctor(self, args):
         """Any USD Authorised doctor in any city. Gemini only knew the 3 nearest doctors of the pincode, so when the
         patient asked for Dr. Hafsha Saiyed (Bharuch) while living in Surat, Riya said she was not a USD designer."""
-        from voice_agent.services.appointment_service import is_matched_doctor
-        from voice_agent.services.dentist_service import get_doctor_city
-        from voice_agent.ai.conversation_manager import find_doctor_in_text
+        from voice_agent.services.dentist_service import get_doctor_city, get_api_dentists, _doctor_key
         raw = str(args.get("doctor_name") or "").strip()
         # A city is not a doctor: 'Bharuch' was loosely matched to 'Dr. Bharat R. Patel'
         if self._known_city(raw) and not re.search(r"\bdr\b|doctor|ડૉ|ડો\.|डॉ", raw, re.IGNORECASE):
             return self.find_dentists_in_city({"city": raw})
-        doc = is_matched_doctor(raw, city=None) if raw else ""
-        if not doc:
-            # Gemini's spelling may be off: also try the patient's own last words
-            for t in reversed(self._user_turn_texts()[-2:]):
-                try:
-                    doc = find_doctor_in_text(t, None) or ""
-                except Exception:
-                    doc = ""
-                if doc:
-                    break
+        # Only the name Riya heard in the audio is checked. The speech-to-text caption is not used: its guess
+        # ("Parikh" -> the static list's Dr. Kaveena Parikh) booked the wrong doctor.
+        doc = self._match_doctor(raw, city=None) if raw else ""
+        if not doc and raw:
+            words = {w for w in _doctor_key(raw).split() if len(w) >= 3}
+            same_name = [d for d in get_api_dentists() if words & set(_doctor_key(d.get("name")).split())]
+            if 1 < len(same_name) <= 4:
+                return {
+                    "status": "ambiguous",
+                    "options": [{"name": d.get("name"), "clinic_city": get_doctor_city(d)} for d in same_name],
+                    "message": "More than one USD Authorised Smile Designer has that name. Ask the patient which one they "
+                               "mean, naming each option with its clinic city. One question only.",
+                }
         if not doc:
             return {
                 "status": "not_found",
@@ -1294,7 +1828,7 @@ class GeminiClient:
         if not ws:
             return
         try:
-            await ws.send(json.dumps({"realtimeInput": {"text": f"{note} Use the patient's active reply language ({self._voice_lang()})."}}))
+            await ws.send(json.dumps({"realtimeInput": {"text": f"{note} Reply in the language of the patient's latest sentence (so far: {self._voice_lang()})."}}))
             self.session.awaiting_correction_reply = True
         except Exception as e:
             print(f"[WARN] Failed to send correction note to Gemini Live: {e}")
@@ -1318,18 +1852,83 @@ class GeminiClient:
         except (TimeoutError, httpx.HTTPError, OSError):
             pass
 
+    def _record_live_usage(self, usage):
+        """Accumulates Gemini Live token usage per session (by modality) and logs USD/INR cost."""
+        totals = getattr(self.session, "live_usage_totals", None)
+        if totals is None:
+            totals = self.session.live_usage_totals = {"turns": 0}
+        totals["turns"] += 1
+        for key in ("promptTokenCount", "responseTokenCount", "thoughtsTokenCount", "totalTokenCount"):
+            totals[key] = totals.get(key, 0) + int(usage.get(key) or 0)
+        for side, key, total_key in (("in", "promptTokensDetails", "promptTokenCount"),
+                                     ("out", "responseTokensDetails", "responseTokenCount")):
+            split = 0
+            for d in usage.get(key) or []:
+                name = f"{side}_{str(d.get('modality', 'UNKNOWN')).lower()}"
+                totals[name] = totals.get(name, 0) + int(d.get("tokenCount") or 0)
+                split += int(d.get("tokenCount") or 0)
+            # Billed tokens that the modality breakdown leaves out (priced at the audio rate, see the cost function)
+            unsplit = int(usage.get(total_key) or 0) - split
+            if unsplit > 0:
+                totals[f"{side}_unsplit"] = totals.get(f"{side}_unsplit", 0) + unsplit
+        if usage.get("toolUsePromptTokenCount"):
+            totals["toolUsePromptTokenCount"] = totals.get("toolUsePromptTokenCount", 0) + int(usage["toolUsePromptTokenCount"])
+        # Any usage field the cost does not know about yet is printed once, so a new billing field is never missed
+        known = {"promptTokenCount", "responseTokenCount", "thoughtsTokenCount", "totalTokenCount",
+                 "promptTokensDetails", "responseTokensDetails", "toolUsePromptTokenCount"}
+        new_fields = set(usage) - known - getattr(self.session, "live_usage_fields_seen", set())
+        if new_fields:
+            self.session.live_usage_fields_seen = getattr(self.session, "live_usage_fields_seen", set()) | new_fields
+            print(f"[USAGE] new usage fields from Gemini (not priced): {json.dumps({k: usage[k] for k in new_fields})}")
+        # A turn with a tool call runs the model twice (the call, then the reply after the tool response) and
+        # usageMetadata sums both, so the real context size is the prompt count divided by the model calls.
+        model_calls = 1 + getattr(self.session, "live_tool_rounds", 0)
+        self.session.live_tool_rounds = 0
+        context_tokens = int(usage.get("promptTokenCount") or 0) // model_calls
+        print(f"[USAGE] turn prompt={usage.get('promptTokenCount', 0)} response={usage.get('responseTokenCount', 0)} "
+              f"thoughts={usage.get('thoughtsTokenCount', 0)} model_calls={model_calls} context~{context_tokens} | session so far: {totals}")
+        started = getattr(self.session, "live_usage_started_at", None)
+        print(format_live_usage_cost(totals, minutes=(time.time() - started) / 60 if started else None))
+        return context_tokens
+
     async def gemini_recv_loop(self, ws):
         city_caption = None
         booking_script = None
         muted_turn = None
         caption_audio_offset = 0
+        if not hasattr(self.session, "cancelled_tool_call_ids") or self.session.cancelled_tool_call_ids is None:
+            self.session.cancelled_tool_call_ids = set()
         try:
             async for raw_message in ws:
                 if not self.session.is_client_connected:
                     break
                     
                 response = json.loads(raw_message)
-                
+
+                if "toolCallCancellation" in response:
+                    cancel_ids = (response.get("toolCallCancellation") or {}).get("ids") or []
+                    if isinstance(cancel_ids, (list, tuple, set)):
+                        self.session.cancelled_tool_call_ids.update(str(cid) for cid in cancel_ids if cid)
+                    elif cancel_ids:
+                        self.session.cancelled_tool_call_ids.add(str(cancel_ids))
+                    self.session.live_tool_rounds = 0
+                    print(f"[INFO] Gemini Live toolCallCancellation ids={cancel_ids}; reset live_tool_rounds=0")
+                    if not any(k in response for k in ("usageMetadata", "toolCall", "serverContent", "sessionResumptionUpdate", "goAway", "setupComplete")):
+                        continue
+
+                if "usageMetadata" in response:
+                    context_tokens = self._record_live_usage(response["usageMetadata"])
+                    # Near the trim point the oldest turns (and the memory notes in them) are about to be dropped:
+                    # re-send the memory note ONCE so name / concern / country / booking stay in the kept recent part.
+                    # Re-armed only after the trim really shrank the context (every copy stays in the context).
+                    last_context = getattr(self.session, "live_last_context_tokens", 0)
+                    if context_tokens < last_context - 4000:
+                        self.session.trim_note_resent = False
+                    self.session.live_last_context_tokens = context_tokens
+                    if context_tokens >= LIVE_CONTEXT_TRIGGER_TOKENS * 0.85 and not getattr(self.session, "trim_note_resent", False):
+                        self.session.trim_note_resent = True
+                        await self.sync_slots_to_gemini(force=True)
+
                 # SESSION RESUMPTION UPDATES (Store fresh handle for zero-interruption reconnects)
                 if "sessionResumptionUpdate" in response:
                     update = response["sessionResumptionUpdate"]
@@ -1351,16 +1950,34 @@ class GeminiClient:
                     print("[INFO] Gemini Live Setup Complete!")
                     ios_debug_log(self.session, "srv_setup_complete")
                     self.session.setup_complete_event.set()
-                    if self.session.user_name or self.session.booking_slots.get("country_code"):
-                        await self.sync_slots_to_gemini()
+                    if (self.session.user_name or self.session.user_concern
+                            or getattr(self.session, "user_profession", "")
+                            or self.session.booking_slots.get("country_code")):
+                        await self.sync_slots_to_gemini(force=True)
                     continue
 
                 # ⚡ TOOL CALL HANDLING (Direct Appointment Submission via Ultimate Smile Design API) ⚡
                 if "toolCall" in response:
                     tool_call = response["toolCall"]
-                    function_calls = tool_call.get("functionCalls", [])
+                    raw_function_calls = tool_call.get("functionCalls", [])
+                    cancelled_ids = getattr(self.session, "cancelled_tool_call_ids", None) or set()
+                    function_calls = []
+                    for fc in raw_function_calls:
+                        fc_id = fc.get("id")
+                        if fc_id and str(fc_id) in cancelled_ids:
+                            cancelled_ids.discard(str(fc_id))
+                            print(f"[INFO] Skipping cancelled tool call id={fc_id} ({fc.get('name')})")
+                            continue
+                        function_calls.append(fc)
+                    if not function_calls:
+                        self.session.live_tool_rounds = 0
+                        continue
+                    self.session.live_tool_rounds = getattr(self.session, "live_tool_rounds", 0) + 1
+                    self.session.note_turn_had_tool = True
                     ios_debug_log(self.session, "srv_tool_call", names=[fc.get("name") for fc in function_calls])
                     function_responses = []
+                    # Booking scripts of this turn are written in the language the patient is speaking now
+                    self._track_patient_language(getattr(self.session, "current_user_transcription", "") or "")
                     # Localized booking questions in the same batch use the newly requested language.
                     for fc in sorted(function_calls, key=lambda call: call.get("name") != "set_reply_language"):
                         func_name = fc.get("name")
@@ -1370,6 +1987,10 @@ class GeminiClient:
                         if func_name == "set_reply_language":
                             result = self.set_reply_language(args)
                             function_responses.append({"name": func_name, "id": func_id, "response": {"result": result}})
+                            continue
+                        if func_name == "lookup_knowledge":
+                            function_responses.append({"name": func_name, "id": func_id,
+                                                       "response": {"result": lookup_knowledge(args.get("topics"), args.get("intents"), args.get("question"))}})
                             continue
                         if (func_name == "submit_appointment_booking" and self.session.consultation_declined
                                 and not self.session.booking_slots.get("is_submitted")):
@@ -1472,9 +2093,9 @@ class GeminiClient:
                                 self.session.booking_slots['doctor_name'] = ''
                             elif doc_val:
                                 from voice_agent.services.appointment_service import is_matched_doctor
-                                matched_d = is_matched_doctor(full_args['doctor_name'], city=self.session.booking_slots.get('clinic_city') or full_args.get('clinic_city'))
+                                matched_d = self._match_doctor(full_args['doctor_name'], city=self.session.booking_slots.get('clinic_city') or full_args.get('clinic_city'))
                                 if not matched_d:
-                                    matched_d = is_matched_doctor(full_args['doctor_name'], city=None)
+                                    matched_d = self._match_doctor(full_args['doctor_name'], city=None)
                                 if matched_d:
                                     full_args['doctor_name'] = matched_d
                                     self.session.booking_slots['doctor_name'] = matched_d
@@ -1561,7 +2182,7 @@ class GeminiClient:
                                 }
                             else:
                                 result = await submit_consultation_appointment(full_args)
-                            if result.get("status") == "success" and not getattr(self.session, "profession_done", False):
+                            if result.get("status") == "success" and not getattr(self.session, "profession_done", False) and not getattr(self.session, "user_profession", ""):
                                 from voice_agent.ai.conversation_manager import profession_question_text
                                 result = dict(result)
                                 result["next_step"] = (
@@ -1601,19 +2222,37 @@ class GeminiClient:
                                             self.session.booking_slots[k] = str(v)
                                 await self.send_json({
                                     "type": "sync_slots",
-                                    "slots": self.session.booking_slots
+                                    "slots": self.session.get_frontend_slots(),
+                                    "userProfession": getattr(self.session, "user_profession", "") or "",
                                 })
                             function_responses.append({
                                 "name": func_name,
                                 "id": func_id,
                                 "response": {"result": result}
                             })
-                        elif func_name == "find_nearest_dentists" and self.session.consultation_declined:
+                        elif func_name == "find_nearest_dentists" and cu.is_international(
+                                self.session.booking_slots.get("country_code") or self.session.remembered_country_code):
                             function_responses.append({"name": func_name, "id": func_id, "response": {"result": {
-                                "status": "booking_declined",
-                                "message": "Continue with dental questions until the patient explicitly asks to book again.",
+                                "status": "not_applicable",
+                                "message": self._remembered_country_rule() + " Do NOT name any doctor now. If the patient "
+                                           "gave a postal code or city, call set_patient_location with it; otherwise continue "
+                                           "the current step.",
                             }}})
-                        elif func_name == "find_nearest_dentists" and not self.session.booking_slots.get("country_code"):
+                            continue
+                        elif func_name == "find_nearest_dentists" and self.session.consultation_declined:
+                            raw_decl_pin = re.sub(r"\D", "", self._ascii_digits(str(args.get("pincode") or "")))
+                            if (self.session.booking_slots.get("country_code") == "IN"
+                                    and len(raw_decl_pin) == 6
+                                    and (getattr(self.session, "pincode_asked_by_bot", False) or self._user_said_pincode(raw_decl_pin))):
+                                self.session.consultation_declined = False
+                                self.session.consultation_agreed = True
+                            else:
+                                function_responses.append({"name": func_name, "id": func_id, "response": {"result": {
+                                    "status": "booking_declined",
+                                    "message": "The patient previously declined booking. Do NOT say their pincode is invalid; politely ask if they want to book an appointment again, and if they confirm call set_patient_location with ask_country=true and reopen_requested=true.",
+                                }}})
+                                continue
+                        if func_name == "find_nearest_dentists" and not self.session.booking_slots.get("country_code"):
                             function_responses.append({"name": func_name, "id": func_id,
                                                        "response": {"result": self._ask_country()}})
                         elif func_name == "find_nearest_dentists" and cu.is_international(self.session.booking_slots):
@@ -1767,7 +2406,11 @@ class GeminiClient:
                             print(f"[INFO] set_patient_location {args} -> {result.get('status')}")
                             function_responses.append({"name": func_name, "id": func_id, "response": {"result": result}})
                             if result["status"] == "ok":
-                                await self.send_json({"type": "sync_slots", "slots": dict(self.session.booking_slots)})
+                                await self.send_json({
+                                    "type": "sync_slots",
+                                    "slots": self.session.get_frontend_slots(),
+                                    "userProfession": getattr(self.session, "user_profession", "") or "",
+                                })
                         elif func_name == "find_dentists_in_city":
                             result = await asyncio.to_thread(self.find_dentists_in_city, args)
                             print(f"[INFO] find_dentists_in_city {args.get('city')!r} -> {result.get('status')} {[d.get('name') for d in result.get('dentists', [])]}")
@@ -1794,8 +2437,9 @@ class GeminiClient:
                             "functionResponses": function_responses
                         }
                     }
-                    await ws.send(json.dumps(tool_response_message))
-                    print("[INFO] Sent tool response back to Gemini Live WebSocket")
+                    tool_payload = json.dumps(tool_response_message)
+                    await ws.send(tool_payload)
+                    print(f"[USAGE] tool response {[r.get('name') for r in function_responses]}: {len(tool_payload)} chars")
                     continue
                     
                 server_content = response.get("serverContent", {})
@@ -1885,10 +2529,14 @@ class GeminiClient:
                             "type": "user_text_chunk",
                             "text": user_chunk,
                             "turnId": self.session.current_voice_turn_id,
-                            "slots": dict(self.session.booking_slots),
+                            "slots": self.session.get_frontend_slots(),
                             "userName": self.session.user_name,
                             "userConcern": self.session.user_concern,
+                            "userProfession": getattr(self.session, "user_profession", "") or "",
                             "userCity": self.session.booking_slots.get("city"),
+                            "userCountry": self.session.booking_slots.get("country"),
+                            "userCountryCode": self.session.booking_slots.get("country_code"),
+                            "userPincode": self.session.booking_slots.get("pincode"),
                             "userDoctor": self.session.booking_slots.get("doctor_name"),
                             "userPhone": self.session.booking_slots.get("phone")
                         })
@@ -1987,9 +2635,9 @@ class GeminiClient:
                                     self.session.booking_slots['doctor_name'] = ''
                                 elif doc_val:
                                     from voice_agent.services.appointment_service import is_matched_doctor
-                                    matched_d = is_matched_doctor(full_args['doctor_name'], city=self.session.booking_slots.get('clinic_city') or full_args.get('clinic_city'))
+                                    matched_d = self._match_doctor(full_args['doctor_name'], city=self.session.booking_slots.get('clinic_city') or full_args.get('clinic_city'))
                                     if not matched_d:
-                                        matched_d = is_matched_doctor(full_args['doctor_name'], city=None)
+                                        matched_d = self._match_doctor(full_args['doctor_name'], city=None)
                                     if matched_d:
                                         full_args['doctor_name'] = matched_d
                                         self.session.booking_slots['doctor_name'] = matched_d
@@ -2105,7 +2753,8 @@ class GeminiClient:
                                                 self.session.booking_slots[k] = str(v)
                                     await self.send_json({
                                         "type": "sync_slots",
-                                        "slots": self.session.booking_slots
+                                        "slots": self.session.get_frontend_slots(),
+                                        "userProfession": getattr(self.session, "user_profession", "") or "",
                                     })
                                 print(f"[INFO] Gemini Live modelTurn part invoked submit_appointment_booking with args: {full_args}, result: {res}")
                             elif (func_name == "find_nearest_dentists" and self.session.booking_slots.get("country_code") == "IN"
@@ -2261,6 +2910,9 @@ class GeminiClient:
                     # count as "submit" and re-submit (even un-cancel) the previous booking.
                     if user_text.strip().startswith("SYSTEM INSTRUCTION"):
                         user_text = ""
+                    self._track_reply_language(spoken_reply, user_text)
+                    # The patient's own sentence has the last word: it unlocks a call stuck in an earlier language
+                    self._track_patient_language(user_text)
 
                     bot_text_to_send = self.session.full_bot_reply or ""
                     clean_text = clean_assistant_text(bot_text_to_send) if bot_text_to_send else ""
@@ -2476,9 +3128,9 @@ class GeminiClient:
                         if self.session.booking_slots.get("doctor_name") and self.session.booking_slots.get("city"):
                             try:
                                 from voice_agent.services.appointment_service import is_matched_doctor
-                                matched = is_matched_doctor(self.session.booking_slots["doctor_name"], city=self.session.booking_slots.get("clinic_city") or self.session.booking_slots.get("city"))
+                                matched = self._match_doctor(self.session.booking_slots["doctor_name"], city=self.session.booking_slots.get("clinic_city") or self.session.booking_slots.get("city"))
                                 if not matched:
-                                    matched = is_matched_doctor(self.session.booking_slots["doctor_name"], city=None)
+                                    matched = self._match_doctor(self.session.booking_slots["doctor_name"], city=None)
                                 if matched:
                                     self.session.booking_slots["doctor_name"] = matched
                                 else:
@@ -2487,7 +3139,8 @@ class GeminiClient:
                                 pass
                         await self.send_json({
                             "type": "sync_slots",
-                            "slots": self.session.booking_slots
+                            "slots": self.session.get_frontend_slots(),
+                            "userProfession": getattr(self.session, "user_profession", "") or "",
                         })
 
                     # ⚡ Check for Step 3.5 Compulsory Single-Message City Confirmation Turn ⚡
@@ -2607,9 +3260,9 @@ class GeminiClient:
                         if slots_to_send.get("doctor_name"):
                             try:
                                 from voice_agent.services.appointment_service import is_matched_doctor
-                                matched = is_matched_doctor(slots_to_send["doctor_name"], city=slots_to_send.get("city"))
+                                matched = self._match_doctor(slots_to_send["doctor_name"], city=slots_to_send.get("city"))
                                 if not matched:
-                                    matched = is_matched_doctor(slots_to_send["doctor_name"], city=None)
+                                    matched = self._match_doctor(slots_to_send["doctor_name"], city=None)
                                 if matched:
                                     slots_to_send["doctor_name"] = matched
                                     self.session.booking_slots["doctor_name"] = matched
@@ -2671,7 +3324,8 @@ class GeminiClient:
                                             self.session.booking_slots[k] = str(v)
                                 await self.send_json({
                                     "type": "sync_slots",
-                                    "slots": self.session.booking_slots
+                                    "slots": self.session.get_frontend_slots(),
+                                    "userProfession": getattr(self.session, "user_profession", "") or "",
                                 })
                                 act_type = "cancelled" if is_cancel_req else ("updated" if slots_to_send["is_update"] else "submitted")
                                 print(f"[INFO] Fast-path appointment {act_type} in Voice Mode: {slots_to_send}")
@@ -2704,7 +3358,9 @@ class GeminiClient:
                     submit_done_now = getattr(self.session, "last_submit_turn_id", None) == self.session.current_voice_turn_id
                     if submit_done_now and correction_note is None and not is_correction_reply \
                             and self.session.booking_slots.get("is_submitted") \
-                            and not getattr(self.session, "profession_done", False) and not text_asks_profession(clean_text):
+                            and not getattr(self.session, "profession_done", False) \
+                            and not getattr(self.session, "user_profession", "") \
+                            and not text_asks_profession(clean_text):
                         from voice_agent.ai.conversation_manager import profession_question_text
                         correction_note = (
                             "[BACKEND NOTE - not spoken by the patient. Do not read this note aloud.] The appointment request is "
@@ -2760,10 +3416,14 @@ class GeminiClient:
                             **({"captionId": caption_id} if caption_id else {}),
                             "tag": final_tag,
                             "totalChunks": self.session.chunk_index,
-                            "slots": dict(self.session.booking_slots),
+                            "slots": self.session.get_frontend_slots(),
                             "userName": self.session.user_name,
                             "userConcern": self.session.user_concern,
+                            "userProfession": getattr(self.session, "user_profession", "") or "",
                             "userCity": self.session.booking_slots.get("city"),
+                            "userCountry": self.session.booking_slots.get("country"),
+                            "userCountryCode": self.session.booking_slots.get("country_code"),
+                            "userPincode": self.session.booking_slots.get("pincode"),
                             "userDoctor": self.session.booking_slots.get("doctor_name"),
                             "userPhone": self.session.booking_slots.get("phone"),
                             **({"resumeSpeech": country_question} if country_question else {}),

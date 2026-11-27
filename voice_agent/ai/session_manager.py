@@ -1,10 +1,100 @@
+import os
 import time
 import asyncio
+import threading
 from threading import RLock
 from voice_agent.utils.constants import DEFAULT_LANGUAGE
 from voice_agent.audio.vad import SileroVADState
 
+# ---------------------------------------------------------------------------------------------
+# Voice calls are speech-to-speech: Gemini hears the patient's audio itself and passes what it heard to the
+# booking tools (prepare_review_summary, find_nearest_dentists, check_doctor, ...). The speech-to-text caption
+# of the same audio is often wrong ("बहुत माज ज्ञानी समस्या से" for a wisdom-tooth problem, "Dr. Chaitali
+# Parikh" parsed as Dr. Kaveena Parikh, "Maja bhau" parsed as the city Bhuj), so while a voice caption is being
+# parsed it may not write these patient details. Flow flags (consultation yes/no, which question is pending)
+# still update. The guard is per thread, so tool calls handled at the same moment write normally.
+# Set VOICE_SLOTS_FROM_TRANSCRIPT=1 in .env to let captions fill them again.
+# ---------------------------------------------------------------------------------------------
+CAPTION_PROTECTED_SLOTS = frozenset({
+    "first_name", "last_name", "doctor_name", "city", "pincode", "clinic_city", "message",
+})
+CAPTION_PROTECTED_ATTRS = frozenset({
+    "user_name", "user_concern", "pending_pincode", "pending_city", "pending_display_city", "pending_area",
+    "city_confirm_needed", "pending_doctor_candidate", "travel_destination_city", "is_travel_booking_turn",
+})
+_caption_guard = threading.local()
+
+
+def _guard_blocks(key, protected, current, new):
+    """True (and the attempt is recorded) when a voice caption tries to change a protected detail."""
+    if key not in protected or not getattr(_caption_guard, "on", False):
+        return False
+    if current != new:
+        _caption_guard.blocked[key] = new
+    return True
+
+
+class caption_guard:
+    """`with caption_guard():` - patient details written in this block (this thread only) are dropped."""
+
+    def __enter__(self):
+        self.enabled = os.getenv("VOICE_SLOTS_FROM_TRANSCRIPT", "") != "1"
+        if self.enabled:
+            _caption_guard.on = True
+            _caption_guard.blocked = {}
+        return self
+
+    def __exit__(self, *exc):
+        if self.enabled:
+            blocked = getattr(_caption_guard, "blocked", {})
+            _caption_guard.on = False
+            _caption_guard.blocked = {}
+            shown = {k: str(v)[:40] for k, v in blocked.items() if v not in (None, "", False)}
+            if shown:
+                print(f"[VOICE-SLOTS] caption parse ignored (Riya's own tool values are used): {shown}")
+        return False
+
+
+class SlotDict(dict):
+    """booking_slots: a normal dict, except that a voice caption parse cannot change the patient details."""
+
+    def __setitem__(self, key, value):
+        if _guard_blocks(key, CAPTION_PROTECTED_SLOTS, self.get(key), value):
+            return
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key):
+        if _guard_blocks(key, CAPTION_PROTECTED_SLOTS, self.get(key), None):
+            return
+        super().__delitem__(key)
+
+    def pop(self, key, *default):
+        if key in self and _guard_blocks(key, CAPTION_PROTECTED_SLOTS, self.get(key), None):
+            return self.get(key)
+        return super().pop(key, *default)
+
+    def update(self, *args, **kwargs):
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self.get(key, default)
+
+
 class Session:
+    def __setattr__(self, name, value):
+        if name == "booking_slots" and isinstance(value, dict) and not isinstance(value, SlotDict):
+            value = SlotDict(value)
+        elif _guard_blocks(name, CAPTION_PROTECTED_ATTRS, getattr(self, name, None), value):
+            if not hasattr(self, name):
+                # Never set before: give it the empty value every reader assumes, so code that reads it right
+                # after the blocked write does not raise AttributeError
+                super().__setattr__(name, False if isinstance(value, bool) else None)
+            return
+        super().__setattr__(name, value)
+
     def __init__(self):
         self.is_client_connected = True
         self.vad_state = SileroVADState()
@@ -45,6 +135,8 @@ class Session:
         self.user_name = ""
         self.name_confirmed = False
         self.user_concern = ""
+        self.user_profession = ""
+        self.cancelled_tool_call_ids = set()
         self.consultation_agreed = False
         self.consultation_offered = False
         self.consultation_declined = False
@@ -77,6 +169,11 @@ class Session:
         self.country_unclear = False
         self.voice_country_question_turn = None
         self.slots_edited_after_submit = False
+        # Country the patient said, kept for the whole call (also after a decline or a reconnect). Riya-only memory:
+        # it lives outside booking_slots, so it is never part of the CRM payload.
+        self.remembered_country_code = ""
+        # Short recap of the chat bubbles from before a close / reopen (Riya-only, never sent to the CRM)
+        self.resume_recap = ""
         self.booking_slots = {
             "first_name": "",
             "last_name": "",
@@ -152,10 +249,16 @@ class Session:
     def intl_city_label(self):
         return self.pending_intl_city or ", ".join(self.intl_city_options[:4])
 
+    def get_frontend_slots(self):
+        slots = dict(self.booking_slots)
+        slots["profession"] = getattr(self, "user_profession", "") or ""
+        return slots
+
     def booking_resume_context(self):
         return {
             "field": self.asking_for_field,
             "language": self.current_language,
+            "profession": getattr(self, "user_profession", "") or "",
             "consultation_agreed": self.consultation_agreed,
             "consultation_declined": self.consultation_declined,
             "doctor_guidance_asked": self.doctor_guidance_asked,
